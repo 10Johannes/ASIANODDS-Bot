@@ -137,6 +137,10 @@ class AsianOddsClient:
         self.password = password
         self.password_md5 = _password_md5_digest(password)
         self.session = session or _build_http_session()
+        # One-shot POST used for the slow GetPlacementInfo call: the retrying
+        # adapter on self.session would retry 502/read-timeouts up to 5x and turn
+        # a single ~60s upstream failure into a multi-minute hang.
+        self._one_shot_session = requests.Session()
         self.login_url = (login_url or self.LOGIN_URL).strip()
         self.odds_format = odds_format
         self.default_bookies = default_bookies
@@ -640,9 +644,16 @@ class AsianOddsClient:
     ) -> Dict[str, Any]:
         """
         Get placement info (min/max stake, current odds) before placing a bet.
+
+        Sent as a one-shot POST (no urllib3 retry adapter) with a generous read
+        timeout: GetPlacementInfo can legitimately take 30-60s server-side (it
+        aggregates prices from all bookies, like Login/Register), and the upstream
+        often answers 502 after ~60s during degrades. A bounded one-shot call lets
+        failures surface here promptly instead of hanging for minutes inside the
+        requests Retry adapter.
         """
         self.ensure_authenticated()
-        
+
         url = f"{self._service_url}/GetPlacementInfo"
         body = {
             "GameId": int(game_id),
@@ -655,15 +666,34 @@ class AsianOddsClient:
             "SportsType": int(sports_type),
             "Timeout": timeout,
         }
-        
-        resp = self._post(
-            url,
-            json=body,
-            headers=self._get_headers(),
-            timeout=timeout + 10,
-        )
+
+        auth_retried = False
+        while True:
+            try:
+                resp = self._one_shot_session.post(
+                    url,
+                    json=body,
+                    headers=self._get_headers(),
+                    timeout=(15, max(70, timeout + 45)),
+                )
+            except requests.exceptions.RequestException as exc:
+                raise _wrap_network_error(exc) from exc
+
+            if resp.status_code in (401, 403) and not auth_retried:
+                auth_retried = True
+                self.relogin()
+                continue
+
+            if resp.status_code >= 500:
+                snippet = (resp.text or "")[:300].strip().replace("\n", " ")
+                raise Exception(
+                    f"GetPlacementInfo upstream error (HTTP {resp.status_code}): {snippet or 'no body'}"
+                    f" [game {game_id} {odds_name}]"
+                )
+            break
+
         resp.raise_for_status()
-        
+
         data = self._parse_response(resp, "GetPlacementInfo")
         self._update_activity()
         return data
