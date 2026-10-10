@@ -8,11 +8,12 @@ import tempfile
 import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from typing import Any, Dict, Optional, Iterable, Union
 
 from telethon import TelegramClient, events
 
-from .config import load_config, save_config
+from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier
 
 
@@ -40,7 +41,7 @@ def _require_peer(name: str, identifier: Optional[str]):
     """
     peer = _to_peer(identifier)
     if peer is None:
-        return None, f"⚠️ {name} is not set or invalid; skipping."
+        return None, f"âš ï¸ {name} is not set or invalid; skipping."
     return peer, None
 
 
@@ -108,7 +109,11 @@ def _get_sport_id(client: AsianOddsClient, sport_name: str, fallback: Optional[i
     sid = _API_SPORT_ID_CACHE.get(_normalize_sport_key(sport_name))
     if sid:
         return sid
-    return fallback
+    if fallback is not None:
+        return fallback
+    # F19: one shared fallback table. Reached only when GetSports did not list the
+    # sport -- exactly the case where per-call-site literals silently diverged.
+    return SPORT_ID_FALLBACKS.get(_normalize_sport_key(sport_name))
 
 
 def _is_main_channel(chat_identifier: str, main_channel: str) -> bool:
@@ -591,10 +596,18 @@ from .api import (
 )
 from .parser import parse_bet_message, set_runtime_api_sport_ids
 from .resolver import resolve_event_and_line, verify_resolved_players
-from .validation import enrich_from_odds, is_duplicate_running_bet
+from .validation import (
+    GuardResult,
+    combine_guard_results,
+    enrich_from_odds,
+    guard_blocks,
+    is_duplicate_running_bet,
+)
 from .betting import (
     place_bet,
     build_place_bet_payload,
+    _as_finite_odds,
+    _parse_selected_odds,
     placement_entry_price,
     extract_placement_reference,
     is_bet_submitted_ao,
@@ -604,7 +617,22 @@ from .bet_queue import BetPlacementQueue, PlacementJob
 from .maintenance import check_api_maintenance
 from .export import export_bets_to_excel
 from .logger import log_message, async_log_sink, format_bet_context
-from .state import get_last_id, set_last_id, has_bet_for_message, mark_bet_for_message, has_bet_signature, mark_bet_signature
+from .state import (
+    get_last_id,
+    set_last_id,
+    has_bet_for_message,
+    mark_bet_for_message,
+    has_bet_signature,
+    mark_bet_signature,
+    record_placement_outcome,
+    suppress_state_writes,
+)
+from .dry_run import (
+    DecisionRecord,
+    dry_run_enabled,
+    is_synthetic_result,
+)
+from .metrics import EventLoopStallMonitor, format_report as format_metrics_report
 
 
 # Tracks bet_signatures currently being retried in background tasks
@@ -687,6 +715,23 @@ async def enqueue_bet_placement(
     original_message: Optional[str] = None,
 ) -> None:
     """Queue bet placement or run immediately when the queue is disabled."""
+    cfg = load_config()
+
+    # Dry-run (plan Phase 1). Suppression is applied HERE, at the single
+    # choke point every placement funnels through, rather than at the ~12
+    # individual mark_bet_* call sites -- a site added later would otherwise miss
+    # the check and silently record a marker for a bet that was never placed.
+    # The flag is also set on `resolved` so betting.place_bet intercepts the
+    # API call itself.
+    #
+    # ORDER MATTERS: this must run BEFORE _mark_bet_processed below. That call
+    # writes the ingress dedup markers, and writing them during a dry run would
+    # make the next real run skip the tip -- a bet silently lost to a diagnostic
+    # mode. Reads are unaffected by suppression, so nothing here is blinded.
+    dry = dry_run_enabled(cfg)
+    suppress_state_writes(dry)
+    resolved["_dry_run"] = dry
+
     # Always use a fresh place_bet_id for this placement attempt. The same
     # resolved dict may be enqueued again by a retry path (e.g.
     # _retry_bet_placement); reusing the uuid would make the API see a repeated
@@ -697,7 +742,6 @@ async def enqueue_bet_placement(
     # the same tip arriving while this one is queued/placing is skipped at ingress.
     _mark_bet_processed(resolved, chat, message_id)
 
-    cfg = load_config()
     if not cfg.get("bet_queue_enabled", True):
         await _place_bet_immediately(
             client_api, resolved, cfg, chat, message_id, original_message
@@ -762,7 +806,7 @@ async def forward_bet_info(
             entity = await client.get_entity(peer)
             await client.send_message(entity, message_to_send)
         except Exception as exc:
-            await log_message(f"⚠️ Error forwarding tip message to {ch}: {exc}")
+            await log_message(f"âš ï¸ Error forwarding tip message to {ch}: {exc}")
 
 
 async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_api: AsianOddsClient, chat: Optional[str] = None, message_id: Optional[int] = None, client: Optional[TelegramClient] = None, forwarder_channels: Optional[Union[str, Iterable[str]]] = None, is_outgoing: Optional[bool] = None) -> None:
@@ -796,7 +840,7 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
             else:
                 # Split on blank lines or separator lines (dashes, equals, etc.)
                 # Split on substantial separators (lines with many dashes/equals) but keep blank lines within segments
-                separator_pattern = r"^[\s]*[-—═]{5,}[-—═\s]*$"
+                separator_pattern = r"^[\s]*[-â€”â•]{5,}[-â€”â•\s]*$"
                 segments = []
                 current_segment = []
 
@@ -840,9 +884,26 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
         else:
             cfg_for_seg = _apply_channel_stake_overrides(cfg, chat_identifier=chat, channel_display_name=channel_display_name)
 
-        bet_info = parse_bet_message(seg_text, cfg_for_seg)
+        seg_skip: Dict[str, Any] = {}
+        bet_info = parse_bet_message(
+            seg_text, cfg_for_seg, skip_detail=seg_skip
+        )
         if not bet_info:
-            # Silently ignore non-bet or out-of-scope segments
+            # `None` covers two different situations and they must not be treated
+            # alike. This segment may simply not be a bet at all -- a header line,
+            # a channel signature, a match listing -- and staying quiet about those
+            # is correct: a bot that narrates every non-tip is unusable in the very
+            # channel it is monitoring.
+            #
+            # But a segment that IS a bet and was refused for an unknown side (F16)
+            # is indistinguishable from a segment that never arrived. An operator
+            # left wondering whether the bot dropped a tip or the tipster posted
+            # nothing has no way to act. The distinction is the whole reason
+            # parse_bet_message grew `skip_detail` rather than just returning None.
+            if seg_skip.get("skip_reason") == "SELECTION_UNMATCHED":
+                await log_message(
+                    "\u23ed Skipped tip, **no bet placed**: " + str(seg_skip.get("reason"))
+                )
             continue
 
         # Persist best-effort source so success/failure logs can show Tipster or Channel.
@@ -905,7 +966,7 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
                 ctx_part = f" {ctx}" if ctx else ""
                 skip_reason = bet_info.get("_skip_reason")
                 if skip_reason:
-                    await log_message(f"⚠️ {skip_reason}.{ctx_part}")
+                    await log_message(f"âš ï¸ {skip_reason}.{ctx_part}")
                 continue
             # Quick retries: some feeds lag by a few seconds; this avoids requiring manual resend.
             quick_attempts = int(max(0, cfg.get("quick_retry_attempts", 2)))
@@ -931,9 +992,9 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
                 ctx_part = f" {ctx}" if ctx else ""
                 skip_reason = bet_info.get("_skip_reason")
                 if skip_reason:
-                    await log_message(f"⚠️ {skip_reason}.{ctx_part}")
+                    await log_message(f"âš ï¸ {skip_reason}.{ctx_part}")
                 else:
-                    await log_message(f"⚠️ No event ID or League ID found.{ctx_part}")
+                    await log_message(f"âš ï¸ No event ID or League ID found.{ctx_part}")
                 continue
             elif not resolved:
                 # If immediate + quick retries fail, start background retry task (deduplicated)
@@ -983,31 +1044,31 @@ async def _retry_resolve_event(client_api: AsianOddsClient, bet_info: Dict[str, 
         if attempts_left <= 0:
             skip_reason = bet_info.get("_skip_reason")
             if skip_reason:
-                await log_message(f"⚠️ {skip_reason}.{ctx_part}")
+                await log_message(f"âš ï¸ {skip_reason}.{ctx_part}")
             else:
-                await log_message(f"⚠️ No matching event/league found in fixtures after retries{ctx_part}")
+                await log_message(f"âš ï¸ No matching event/league found in fixtures after retries{ctx_part}")
             return
         
         for attempt in range(attempts_left):
             skip_reason = bet_info.get("_skip_reason")
             if skip_reason:
                 await log_message(
-                    f"⚠️ {skip_reason}.{ctx_part} "
-                    f"⏳ Retrying to resolve event/line in {interval_minutes} minute(s)... (attempt {attempt + 1}/{attempts_left})"
+                    f"âš ï¸ {skip_reason}.{ctx_part} "
+                    f"â³ Retrying to resolve event/line in {interval_minutes} minute(s)... (attempt {attempt + 1}/{attempts_left})"
                 )
             else:
                 await log_message(
-                    f"⚠️ No event ID or League ID found.{ctx_part} "
-                    f"⏳ Retrying to resolve event/line in {interval_minutes} minute(s)... (attempt {attempt + 1}/{attempts_left})"
+                    f"âš ï¸ No event ID or League ID found.{ctx_part} "
+                    f"â³ Retrying to resolve event/line in {interval_minutes} minute(s)... (attempt {attempt + 1}/{attempts_left})"
                 )
             await asyncio.sleep(interval_minutes * 60)
 
             if bet_info.get("_no_retry"):
                 skip_reason = bet_info.get("_skip_reason")
                 await log_message(
-                    f"⚠️ {skip_reason}.{ctx_part}"
+                    f"âš ï¸ {skip_reason}.{ctx_part}"
                     if skip_reason
-                    else f"⚠️ No matching event found.{ctx_part}"
+                    else f"âš ï¸ No matching event found.{ctx_part}"
                 )
                 return
             
@@ -1028,9 +1089,9 @@ async def _retry_resolve_event(client_api: AsianOddsClient, bet_info: Dict[str, 
         
         skip_reason = bet_info.get("_skip_reason")
         if skip_reason:
-            await log_message(f"⚠️ {skip_reason}.{ctx_part}")
+            await log_message(f"âš ï¸ {skip_reason}.{ctx_part}")
         else:
-            await log_message(f"⚠️ No matching event/league found in fixtures after retries{ctx_part}")
+            await log_message(f"âš ï¸ No matching event/league found in fixtures after retries{ctx_part}")
     finally:
         if sig:
             _active_retry_signatures.discard(sig)
@@ -1044,11 +1105,11 @@ async def _retry_enrich_odds(client_api: AsianOddsClient, resolved: Dict[str, An
         interval_minutes = max(0, float(cfg.get("retry_interval_minutes", 0)))
         
         if attempts_left <= 0:
-            await log_message(f"⚠️ Event {resolved['eventId']} not found in odds response or missing periods after retries")
+            await log_message(f"âš ï¸ Event {resolved['eventId']} not found in odds response or missing periods after retries")
             return
         
         for attempt in range(attempts_left):
-            await log_message(f"⏳ Retrying to fetch odds/line in {interval_minutes} minute(s)... (attempt {attempt + 1}/{attempts_left})")
+            await log_message(f"â³ Retrying to fetch odds/line in {interval_minutes} minute(s)... (attempt {attempt + 1}/{attempts_left})")
             await asyncio.sleep(interval_minutes * 60)
             
             ok = await enrich_from_odds(client_api, resolved)
@@ -1056,7 +1117,7 @@ async def _retry_enrich_odds(client_api: AsianOddsClient, resolved: Dict[str, An
                 await enqueue_bet_placement(client_api, resolved, cfg, chat, message_id, original_message)
                 return
         
-        await log_message(f"⚠️ Event {resolved['eventId']} not found in odds response or missing periods after retries")
+        await log_message(f"âš ï¸ Event {resolved['eventId']} not found in odds response or missing periods after retries")
     finally:
         if sig:
             _active_retry_signatures.discard(sig)
@@ -1067,19 +1128,19 @@ async def _refresh_line_before_retry(client_api: AsianOddsClient, bet_info: Dict
     try:
         refreshed = await resolve_event_and_line(client_api, bet_info, cfg)
     except Exception as exc:
-        await log_message(f"⚠️ Bet retry: exception refreshing event/line: {exc}")
+        await log_message(f"âš ï¸ Bet retry: exception refreshing event/line: {exc}")
         return False
 
     if not refreshed:
-        await log_message("⚠️ Bet retry: unable to refresh event/line from fixtures.")
+        await log_message("âš ï¸ Bet retry: unable to refresh event/line from fixtures.")
         return False
 
     try:
         if not await enrich_from_odds(client_api, bet_info):
-            await log_message("⚠️ Bet retry: odds refresh failed for current event.")
+            await log_message("âš ï¸ Bet retry: odds refresh failed for current event.")
             return False
     except Exception as exc:
-        await log_message(f"⚠️ Bet retry: exception refreshing odds: {exc}")
+        await log_message(f"âš ï¸ Bet retry: exception refreshing odds: {exc}")
         return False
 
     return True
@@ -1106,13 +1167,13 @@ def _format_history_statement_reply(
     bookies: str,
 ) -> str:
     lines = [
-        "📒 *History statement*",
-        f"📅 {from_label} → {to_label}",
-        f"🏦 Bookies: {bookies}",
+        "ðŸ“’ *History statement*",
+        f"ðŸ“… {from_label} â†’ {to_label}",
+        f"ðŸ¦ Bookies: {bookies}",
         "",
-        f"💰 Total turnover: {parsed['total_turnover']:.2f}",
-        f"📈 Total win/loss: {parsed['total_win_loss']:+.2f}",
-        f"💵 Total commission: {parsed['total_commission']:.2f}",
+        f"ðŸ’° Total turnover: {parsed['total_turnover']:.2f}",
+        f"ðŸ“ˆ Total win/loss: {parsed['total_win_loss']:+.2f}",
+        f"ðŸ’µ Total commission: {parsed['total_commission']:.2f}",
     ]
     items = parsed.get("items") or []
     if not items:
@@ -1125,7 +1186,7 @@ def _format_history_statement_reply(
         dow = row.get("date_day_name") or ""
         dow_str = f" ({dow})" if dow else ""
         remark = row.get("remark") or ""
-        remark_str = f" — {remark}" if remark else ""
+        remark_str = f" â€” {remark}" if remark else ""
         lines.append(
             f"{i}. {day}{dow_str}{remark_str}\n"
             f"   Turnover {row.get('turnover', 0):.2f} | "
@@ -1133,7 +1194,7 @@ def _format_history_statement_reply(
             f"Balance {row.get('balance', 0):.2f}"
         )
     if len(items) > 25:
-        lines.append(f"\n_… and {len(items) - 25} more day(s)._")
+        lines.append(f"\n_â€¦ and {len(items) - 25} more day(s)._")
     return "\n".join(lines)
 
 
@@ -1209,16 +1270,16 @@ def _parse_history_statement_date_range(
 def _bet_status_icon(status: str) -> str:
     s = (status or "").strip()
     if s == "Won":
-        return "✅"
+        return "âœ…"
     if s in ("Lost", "Rejected"):
-        return "❌"
+        return "âŒ"
     if s == "Pending":
-        return "🔄"
+        return "ðŸ”„"
     if s == "Void":
-        return "⚪"
+        return "âšª"
     if s == "Cancelled":
-        return "🚫"
-    return "⏳"
+        return "ðŸš«"
+    return "â³"
 
 
 _BET_ATTRIBUTE_ALIASES = {
@@ -1293,7 +1354,7 @@ def _format_bet_list_message(
 
         status_icon = _bet_status_icon(str(status))
         hdp_str = f" ({hdp})" if hdp else ""
-        ref_str = f"\n   🏷️ Ref: {ref}" if ref else ""
+        ref_str = f"\n   ðŸ·ï¸ Ref: {ref}" if ref else ""
         pnl_str = ""
         if pnl is not None and str(pnl).strip() not in ("", "0", "0.0"):
             try:
@@ -1303,8 +1364,8 @@ def _format_bet_list_message(
 
         lines.append(
             f"{i}. {home} vs {away}\n"
-            f"   📌 {bet_type}{hdp_str} | 📈 {odds} | 💰 {stake}\n"
-            f"   🏦 {bookie} | {status_icon} {status}{pnl_str} | {league}{ref_str}"
+            f"   ðŸ“Œ {bet_type}{hdp_str} | ðŸ“ˆ {odds} | ðŸ’° {stake}\n"
+            f"   ðŸ¦ {bookie} | {status_icon} {status}{pnl_str} | {league}{ref_str}"
         )
     if hidden:
         lines.append(f"\n({hidden} duplicate entr{'y' if hidden == 1 else 'ies'} hidden)")
@@ -1316,17 +1377,17 @@ def _format_bet_list_message(
 def _sport_emoji(sport: str) -> str:
     s = (sport or "").strip().lower()
     if s in {"tennis"}:
-        return "🎾"
+        return "ðŸŽ¾"
     if s in {"soccer", "football"}:
         # In this bot, "Football" tips are treated as Soccer
-        return "⚽"
+        return "âš½"
     if s in {"basketball"}:
-        return "🏀"
+        return "ðŸ€"
     if s in {"baseball"}:
-        return "⚾"
+        return "âš¾"
     if s in {"hockey", "ice hockey"}:
-        return "🏒"
-    return "🏟️"
+        return "ðŸ’"
+    return "ðŸŸï¸"
 
 
 def _extract_failure_reason(*, result: Optional[Dict[str, Any]] = None, straight: Optional[dict] = None, exc: Optional[BaseException] = None) -> str:
@@ -1408,7 +1469,7 @@ def _extract_failure_reason(*, result: Optional[Dict[str, Any]] = None, straight
 
 
 def _bookie_confidence_retry_levels(cfg: Dict[str, Any]) -> list[str]:
-    """Confidence levels to try when the bookie rejects (high → medium → low)."""
+    """Confidence levels to try when the bookie rejects (high â†’ medium â†’ low)."""
     primary = str(cfg.get("confidence", "high") or "high").strip().lower()
     levels = [primary or "high"]
     if not cfg.get("place_retry_on_rejection", True):
@@ -1417,6 +1478,98 @@ def _bookie_confidence_retry_levels(cfg: Dict[str, Any]) -> list[str]:
         if level not in levels:
             levels.append(level)
     return levels
+
+
+class PlacementOutcomeReason(Enum):
+    """Terminal outcome of a placement attempt (plan section 3.4, F34/F35).
+
+    ``PLACED`` and ``REJECTED_ALL_LEVELS`` are FINAL: the tip is done and must
+    not be replayed, so they persist ``bet_done``/``bet_sig``. Every other value
+    means the bet was NOT placed (or its fate is unknown), so the tip must stay
+    replayable -- it is recorded under ``bet_skip:``, never ``bet_done`` (F35).
+    """
+
+    PLACED = "placed"
+    REJECTED_ALL_LEVELS = "rejected_all_levels"
+    SKIPPED_TOLERANCE = "skipped_odds_tolerance"
+    SKIPPED_NO_LINE = "skipped_no_fresh_line"
+    SKIPPED_GUARD = "skipped_guard_unknown"
+    SKIPPED_BALANCE = "skipped_insufficient_balance"
+    FAILED_TRANSIENT = "failed_transient"
+    UNKNOWN_TIMEOUT = "unknown_timeout"
+
+
+_FINAL_PLACEMENT_OUTCOMES = frozenset(
+    {
+        PlacementOutcomeReason.PLACED,
+        PlacementOutcomeReason.REJECTED_ALL_LEVELS,
+    }
+)
+
+
+def _placement_outcome_message(
+    reason: PlacementOutcomeReason,
+    *,
+    last_transient_reason: Optional[str] = None,
+) -> str:
+    """Human text for a non-final terminal outcome (F34: no false claims).
+
+    Only ``UNKNOWN_TIMEOUT`` may say "sent to the bookmaker" -- and only there a
+    PlaceBet with a reference actually went out. The three skip paths that the
+    old code misreported as "sent but not accepted" each get their own honest
+    message.
+    """
+    if reason is PlacementOutcomeReason.SKIPPED_TOLERANCE:
+        return "Skipped: odds below tolerance; the bet was not sent."
+    if reason is PlacementOutcomeReason.SKIPPED_NO_LINE:
+        return "Skipped: could not refresh line before placing; the bet was not sent."
+    if reason is PlacementOutcomeReason.SKIPPED_GUARD:
+        return (
+            "Placement outcome unknown; could not confirm with the bookmaker, "
+            "not re-placing."
+        )
+    if reason is PlacementOutcomeReason.SKIPPED_BALANCE:
+        return "Skipped: balance gate did not pass; the bet was not sent."
+    if reason is PlacementOutcomeReason.UNKNOWN_TIMEOUT:
+        return (
+            "Bet was sent to the bookmaker but was not accepted in time; "
+            "outcome unknown, re-check before re-placing."
+        )
+    return (
+        "Could not submit the bet: "
+        f"{last_transient_reason or 'unknown error'}; the tip stays replayable."
+    )
+
+
+def _finalize_placement_outcome(
+    resolved: Dict[str, Any],
+    chat: Optional[str],
+    message_id: Optional[int],
+    outcome: PlacementOutcomeReason,
+    *,
+    detail: Optional[str] = None,
+) -> None:
+    """Persist a terminal placement outcome (plan section 3.4).
+
+    FINAL outcomes (placed / bookmaker-rejected) also write the ``bet_done`` /
+    ``bet_sig`` markers so the tip is never re-driven. Every other outcome is
+    written as skipped (replayable), fixing F35: skipped tips were being marked
+    processed and permanently lost.
+    """
+    final = outcome in _FINAL_PLACEMENT_OUTCOMES
+    try:
+        record_placement_outcome(
+            chat,
+            message_id,
+            outcome,
+            reason=detail,
+            signature=resolved.get("bet_signature"),
+            skipped=not final,
+        )
+    except Exception:
+        pass
+    if final:
+        _mark_bet_processed(resolved, chat, message_id)
 
 
 def _mark_bet_processed(resolved: Dict[str, Any], chat: Optional[str], message_id: Optional[int]) -> None:
@@ -1470,6 +1623,11 @@ async def _submit_and_confirm_placement(
     """
     levels = _bookie_confidence_retry_levels(cfg)
     last_reject_detail: Optional[str] = None
+    last_transient_reason: Optional[str] = None
+    # Which non-success path the ladder most recently fell into. F34: each
+    # terminal path must report its own honest message instead of every path
+    # claiming "sent to the bookmaker".
+    terminal_reason: Optional[PlacementOutcomeReason] = None
     result: Optional[Dict[str, Any]] = initial_result
 
     for attempt_idx, confidence in enumerate(levels):
@@ -1477,57 +1635,70 @@ async def _submit_and_confirm_placement(
 
         if attempt_idx > 0:
             await log_message(
-                f"🔁 Bookmaker rejected previous attempt; retrying with *{confidence}* confidence (safer odds)..."
+                f"Bookmaker rejected previous attempt; retrying with *{confidence}* confidence (safer odds)..."
             )
             refreshed = await _refresh_line_before_retry(client_api, resolved, cfg)
             if not refreshed:
+                terminal_reason = PlacementOutcomeReason.SKIPPED_NO_LINE
                 continue
             _renew_unique_request_id(resolved)
 
-        # Re-check odds tolerance against the actual confidence-selected odds before placing
-        try:
-            tip_val = float(resolved.get("odds") or 0)
-            odds_tolerance = float(cfg.get("odds_tolerance", 0.0) or 0.0)
-            if tip_val > 0 and odds_tolerance >= 0:
-                payload = build_place_bet_payload(resolved)
-                bookie_odds_str = payload.get("bookie_odds", "")
-                selected_odds = None
-                if ":" in bookie_odds_str:
-                    selected_odds = float(bookie_odds_str.split(":")[1].strip())
-                elif bookie_odds_str.strip():
-                    # Plain numeric odds string (e.g. "1.333")
-                    try:
-                        selected_odds = float(bookie_odds_str.strip())
-                    except ValueError:
-                        pass
-                if selected_odds is not None and selected_odds < tip_val - odds_tolerance:
-                        ctx = format_bet_context(resolved)
-                        ctx_part = f" {ctx}" if ctx else ""
-                        await log_message(
-                            f"⚠️ Confidence *{confidence}* odds ({selected_odds}) too far below "
-                            f"tip odds ({tip_val}), tolerance={odds_tolerance}.{ctx_part}"
-                        )
-                        result = None
-                        continue
-        except (ValueError, TypeError, Exception):
-            pass
+        # Re-check odds tolerance against the actual confidence-selected odds before
+        # placing. F33: the old code wrapped the payload build AND both float()
+        # conversions in `except (ValueError, TypeError, Exception): pass`, so a
+        # raising payload builder, a multi-bookie price, or "nan" made the check
+        # vanish and the bet was placed at whatever price the feed returned.
+        # Any failure to evaluate the check is now a tolerance FAIL (skip), never
+        # "place anyway"; NaN/Inf are structurally impossible to compare.
+        tip_val = _as_finite_odds(resolved.get("odds"))
+        odds_tolerance = _as_finite_odds(cfg.get("odds_tolerance", 0.0) or 0.0)
+        if (
+            tip_val is not None
+            and tip_val > 0
+            and odds_tolerance is not None
+            and odds_tolerance >= 0
+        ):
+            try:
+                selected_odds = _parse_selected_odds(build_place_bet_payload(resolved))
+            except Exception as exc:
+                await log_message(
+                    f"Could not evaluate odds tolerance before placing; "
+                    f"skipping (payload error: {exc})."
+                )
+                terminal_reason = PlacementOutcomeReason.SKIPPED_TOLERANCE
+                result = None
+                continue
+            if selected_odds is None or selected_odds < tip_val - odds_tolerance:
+                ctx = format_bet_context(resolved)
+                ctx_part = f" {ctx}" if ctx else ""
+                await log_message(
+                    f"Confidence *{confidence}* odds ({selected_odds}) too far below "
+                    f"tip odds ({tip_val}), tolerance={odds_tolerance}; skipping.{ctx_part}"
+                )
+                terminal_reason = PlacementOutcomeReason.SKIPPED_TOLERANCE
+                result = None
+                continue
 
         try:
             result = await asyncio.to_thread(place_bet, client_api, resolved)
             _store_placement_reference(resolved, result)
         except Exception as exc:
+            last_transient_reason = _extract_failure_reason(exc=exc)
             await log_message(
-                f"⚠️ Rejection retry ({confidence}) failed to submit: {_extract_failure_reason(exc=exc)}"
+                f"Rejection retry ({confidence}) failed to submit: {last_transient_reason}"
             )
+            terminal_reason = PlacementOutcomeReason.FAILED_TRANSIENT
             result = None
             continue
 
         if result is None or not is_bet_submitted_ao(result):
             if result is not None:
+                last_transient_reason = _extract_failure_reason(result=result)
                 await log_message(
-                    f"⚠️ Rejection retry ({confidence}) not submitted: "
-                    f"{_extract_failure_reason(result=result)}"
+                    f"Rejection retry ({confidence}) not submitted: "
+                    f"{last_transient_reason}"
                 )
+            terminal_reason = PlacementOutcomeReason.FAILED_TRANSIENT
             result = None
             continue
 
@@ -1536,7 +1707,9 @@ async def _submit_and_confirm_placement(
         if outcome == "accepted":
             msg = _format_place_message_ao(result, resolved)
             await log_message(msg)
-            _mark_bet_processed(resolved, chat, message_id)
+            _finalize_placement_outcome(
+                resolved, chat, message_id, PlacementOutcomeReason.PLACED
+            )
             return True
 
         if outcome == "rejected" and bet_row:
@@ -1548,50 +1721,87 @@ async def _submit_and_confirm_placement(
             )
             if attempt_idx < len(levels) - 1:
                 await log_message(
-                    f"⚠️ {bookie} rejected ({last_reject_detail}); trying another bookie..."
+                    f"{bookie} rejected ({last_reject_detail}); trying another bookie..."
                 )
                 result = None
                 continue
+            terminal_reason = PlacementOutcomeReason.REJECTED_ALL_LEVELS
 
         if outcome == "timeout":
             # The bet may have actually been accepted even though confirmation timed out.
             # Never re-place while the prior attempt's reference shows it landed.
-            if await asyncio.to_thread(_last_attempt_already_placed, client_api, resolved):
+            _timeout_guard = await asyncio.to_thread(
+                _last_attempt_already_placed, client_api, resolved
+            )
+            if guard_blocks(_timeout_guard, cfg):
+                if _timeout_guard is GuardResult.UNKNOWN:
+                    # F34/F35: an unconfirmable reference is NOT "done" and must
+                    # not claim the bet was sent. Keep the tip replayable.
+                    await log_message(
+                        "Placement outcome unknown - could not confirm whether "
+                        "the timed-out bet landed; not re-placing (fail-closed on "
+                        "unknown guard, tip stays replayable)."
+                    )
+                    _finalize_placement_outcome(
+                        resolved,
+                        chat,
+                        message_id,
+                        PlacementOutcomeReason.SKIPPED_GUARD,
+                        detail="timeout with unconfirmable reference",
+                    )
+                    return False
                 await log_message(
-                    "✅ Bet placement confirmed on retry (previously timed out) — not re-placing."
+                    "Bet placement confirmed, not re-placing (previously timed out)."
                 )
-                _mark_bet_processed(resolved, chat, message_id)
+                _finalize_placement_outcome(
+                    resolved, chat, message_id, PlacementOutcomeReason.PLACED
+                )
                 return True
             if attempt_idx < len(levels) - 1:
                 result = None
                 continue
-            break
+            terminal_reason = PlacementOutcomeReason.UNKNOWN_TIMEOUT
 
         result = None
 
-    if last_reject_detail:
+    # ---- Terminal reporting (F34: every path gets its own honest message) ----
+    if terminal_reason is PlacementOutcomeReason.REJECTED_ALL_LEVELS:
+        # The bookmaker explicitly rejected on every level: a final decision.
+        detail = last_reject_detail or "rejected by bookmaker"
         await log_message(
             _format_failed_bet_message(
                 resolved,
                 reason=(
-                    f"Bookmaker rejected bet after trying {len(levels)} price level(s) "
-                    f"({last_reject_detail}). Check /nonrunningbets."
+                    f"Bet was rejected after trying {len(levels)} price level(s) "
+                    f"({detail}). Check /nonrunningbets."
                 ),
             )
         )
-    else:
-        await log_message(
-            _format_failed_bet_message(
-                resolved,
-                reason=(
-                    "Bet was sent to the bookmaker but was not accepted in time. "
-                    "Check /nonrunningbets or try again."
-                ),
-            )
+        _finalize_placement_outcome(
+            resolved,
+            chat,
+            message_id,
+            PlacementOutcomeReason.REJECTED_ALL_LEVELS,
+            detail=detail,
         )
-    _mark_bet_processed(resolved, chat, message_id)
-    return False
+        return False
 
+    if terminal_reason is None:
+        # Defensive: no level set a reason (e.g. an empty retry policy).
+        terminal_reason = PlacementOutcomeReason.FAILED_TRANSIENT
+
+    reason_text = _placement_outcome_message(
+        terminal_reason, last_transient_reason=last_transient_reason
+    )
+    await log_message(_format_failed_bet_message(resolved, reason=reason_text))
+    _finalize_placement_outcome(
+        resolved,
+        chat,
+        message_id,
+        terminal_reason,
+        detail=reason_text,
+    )
+    return False
 
 async def _confirm_and_finalize_placement(
     client_api: AsianOddsClient,
@@ -1650,27 +1860,27 @@ def _format_place_message_ao(result: Dict[str, Any], resolved: Dict[str, Any]) -
     except Exception:
         win_amt = 'N/A'
     
-    msg_parts = ["✅ *Bet Placed Successfully!*"]
+    msg_parts = ["âœ… *Bet Placed Successfully!*"]
     if tip_or_channel:
         msg_parts.append(tip_or_channel)
     msg_parts.append("")
     msg_parts.extend(
         [
             f"{sport_icon} *{sport}* - {league}",
-            f"🆚 {team1} vs {team2}",
+            f"ðŸ†š {team1} vs {team2}",
             "",
-            f"💰 Stake: {risk}",
-            f"📈 Odds: {price}",
-            f"📊 To Win: {win_amt}",
+            f"ðŸ’° Stake: {risk}",
+            f"ðŸ“ˆ Odds: {price}",
+            f"ðŸ“Š To Win: {win_amt}",
             "",
-            f"📌 Selection: *{team_name}*",
-            f"📝 Bet Type: {bet_type}",
-            f"🏦 Bookie: {bookie}",
+            f"ðŸ“Œ Selection: *{team_name}*",
+            f"ðŸ“ Bet Type: {bet_type}",
+            f"ðŸ¦ Bookie: {bookie}",
         ]
     )
     
     if bet_ref:
-        msg_parts.append(f"🏷️ Ref: {bet_ref}")
+        msg_parts.append(f"ðŸ·ï¸ Ref: {bet_ref}")
     
     return "\n".join(msg_parts)
 
@@ -1695,37 +1905,62 @@ def _store_placement_reference(resolved: Dict[str, Any], result: Optional[Dict[s
         pass
 
 
-def _last_attempt_already_placed(client_api: AsianOddsClient, resolved: Dict[str, Any]) -> bool:
+def _last_attempt_already_placed(client_api: AsianOddsClient, resolved: Dict[str, Any]) -> GuardResult:
     """
-    True when the most recent PlaceBet attempt actually landed (running/pending/accepted).
-    Queries GetBetByReference so a re-place is blocked while the prior attempt is in-flight.
+    Whether the most recent PlaceBet attempt actually landed (running/pending/accepted).
+
+    Queries GetBetByReference so a re-place is blocked while the prior attempt is
+    in-flight. Returns tri-state (plan section 3.1): DUPLICATE when confirmed
+    placed, CLEAR when confirmed absent, UNKNOWN when the lookup failed or the bet
+    is still in transit (``Code -200``) -- the last case must NOT be read as "not
+    placed" (F40).
     """
     ref = resolved.get("_last_placement_reference")
     if not ref:
-        return False
+        # No prior attempt to check. Whether this should be UNKNOWN (F40) is
+        # decided by section 3.5; here it stays CLEAR to keep section 3.2 scoped.
+        return GuardResult.CLEAR
+    lookup = getattr(client_api, "get_bet_by_reference_result", None)
     try:
-        row = client_api.get_bet_by_reference_optional(ref)
+        if lookup is not None:
+            code, row = lookup(ref)
+        else:
+            # Older/duck-typed client without the code-aware method: a missing row
+            # is indistinguishable from a failed lookup, so report UNKNOWN.
+            row = client_api.get_bet_by_reference_optional(ref)
+            code = 0 if row is not None else -1
     except Exception:
-        return False
+        return GuardResult.UNKNOWN
+    if code == -200:
+        # Still in transit: ambiguous by definition.
+        return GuardResult.UNKNOWN
+    if code != 0:
+        # Auth/rate-limit/server failure. Not "not placed".
+        return GuardResult.UNKNOWN
     if not row:
-        return False
+        return GuardResult.CLEAR
     status = str(row.get("Status") or "").strip().lower()
-    return status not in ("rejected", "cancelled", "void", "deleted")
+    if status in ("rejected", "cancelled", "void", "deleted"):
+        return GuardResult.CLEAR
+    return GuardResult.DUPLICATE
 
 
-def _bet_already_placed(client_api: AsianOddsClient, resolved: Dict[str, Any]) -> bool:
+def _bet_already_placed(client_api: AsianOddsClient, resolved: Dict[str, Any]) -> GuardResult:
     """
     Unified duplicate guard for retry/re-take paths: the bet is already placed when it
     appears in running bets OR the prior attempt's placement reference confirms it.
-    force_incoming/outgoing do NOT bypass this check — re-placing a bet that is
+    force_incoming/outgoing do NOT bypass this check â€” re-placing a bet that is
     already on the book (or already confirmed by a prior reference) is never intended.
     """
     try:
-        if is_duplicate_running_bet(client_api, resolved):
-            return True
+        running = is_duplicate_running_bet(client_api, resolved)
     except Exception:
-        pass
-    return _last_attempt_already_placed(client_api, resolved)
+        # A guard that raises is exactly an UNKNOWN result, never a pass (F32).
+        running = GuardResult.UNKNOWN
+    return combine_guard_results(
+        running,
+        _last_attempt_already_placed(client_api, resolved),
+    )
 
 
 def _format_tipster_or_channel_line(info: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -1741,12 +1976,12 @@ def _format_tipster_or_channel_line(info: Optional[Dict[str, Any]]) -> Optional[
     tipster_raw = info.get("tipster")
     tipster = str(tipster_raw).strip() if tipster_raw is not None else ""
     if tipster and tipster.lower() not in {"default", "unknown", "n/a", "na", "none"}:
-        return f"👤 Tipster: {tipster}"
+        return f"ðŸ‘¤ Tipster: {tipster}"
 
     channel_raw = info.get("source_channel") or info.get("channel") or info.get("channel_name")
     channel = str(channel_raw).strip() if channel_raw is not None else ""
     if channel:
-        return f"📣 Channel: {channel}"
+        return f"ðŸ“£ Channel: {channel}"
 
     return None
 
@@ -1772,29 +2007,29 @@ def _format_failed_bet_message(
     ctx = format_bet_context(resolved)
     tip_or_channel = _format_tipster_or_channel_line(resolved)
 
-    msg_parts = ["❌ *Bet Failed!*"]
+    msg_parts = ["âŒ *Bet Failed!*"]
     if tip_or_channel:
         msg_parts.append(tip_or_channel)
     msg_parts.append("")
     msg_parts.extend(
         [
             f"{sport_icon} *{sport}* - {league}",
-            f"🆚 {team1} vs {team2}",
+            f"ðŸ†š {team1} vs {team2}",
             "",
-            f"💰 Stake: €{stake}",
-            f"📈 Odds: {odds}",
+            f"ðŸ’° Stake: â‚¬{stake}",
+            f"ðŸ“ˆ Odds: {odds}",
             "",
-            f"📌 Selection: *{selection}*",
-            f"📝 Bet Type: {bet_type}",
+            f"ðŸ“Œ Selection: *{selection}*",
+            f"ðŸ“ Bet Type: {bet_type}",
         ]
     )
     if ctx:
-        msg_parts.append(f"🏷️ {ctx}")
-    msg_parts.append(f"🚫 Reason: {reason}")
+        msg_parts.append(f"ðŸ·ï¸ {ctx}")
+    msg_parts.append(f"ðŸš« Reason: {reason}")
 
     if retry_minutes is not None and retry_attempt is not None and retry_total is not None:
         msg_parts.append(
-            f"⏳ Retrying in {retry_minutes} minute(s)... (attempt {retry_attempt}/{retry_total})"
+            f"â³ Retrying in {retry_minutes} minute(s)... (attempt {retry_attempt}/{retry_total})"
         )
 
     return "\n".join(msg_parts)
@@ -1820,9 +2055,16 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
         # Before logging a new retry failure message, check API running bets.
         # This prevents noisy "retake" failure messages when the bet is already placed.
         try:
-            if await asyncio.to_thread(_bet_already_placed, client_api, resolved):
+            _guard = await asyncio.to_thread(_bet_already_placed, client_api, resolved)
+            if guard_blocks(_guard, cfg):
+                if _guard is GuardResult.UNKNOWN:
+                    await log_message(
+                        f"Guard for event {resolved.get('eventId')} inconclusive; "
+                        "stopping retries (fail-closed on unknown guard)."
+                    )
+                    return
                 await log_message(
-                    f"⚠️ Bet already placed for event {resolved.get('eventId')}, stopping retries."
+                    f"âš ï¸ Bet already placed for event {resolved.get('eventId')}, stopping retries."
                 )
                 if chat is not None and message_id is not None:
                     try:
@@ -1853,9 +2095,16 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
         try:
             # If bet already appears in running bets, stop retrying and mark as done
             try:
-                if await asyncio.to_thread(_bet_already_placed, client_api, resolved):
+                _guard = await asyncio.to_thread(_bet_already_placed, client_api, resolved)
+                if guard_blocks(_guard, cfg):
+                    if _guard is GuardResult.UNKNOWN:
+                        await log_message(
+                            f"Guard for event {resolved.get('eventId')} inconclusive; "
+                            "stopping retries (fail-closed on unknown guard)."
+                        )
+                        return
                     await log_message(
-                        f"⚠️ Bet already placed for event {resolved.get('eventId')}, stopping retries."
+                        f"âš ï¸ Bet already placed for event {resolved.get('eventId')}, stopping retries."
                     )
                     if chat is not None and message_id is not None:
                         try:
@@ -1881,9 +2130,16 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
 
             # Re-run duplicate check with the refreshed lineId to avoid double-bets if a manual bet slipped in
             try:
-                if await asyncio.to_thread(_bet_already_placed, client_api, resolved):
+                _guard = await asyncio.to_thread(_bet_already_placed, client_api, resolved)
+                if guard_blocks(_guard, cfg):
+                    if _guard is GuardResult.UNKNOWN:
+                        await log_message(
+                            f"Guard for event {resolved.get('eventId')} inconclusive; "
+                            "stopping retries (fail-closed on unknown guard)."
+                        )
+                        return
                     await log_message(
-                        f"⚠️ Bet already placed for event {resolved.get('eventId')} (after refresh), stopping retries."
+                        f"âš ï¸ Bet already placed for event {resolved.get('eventId')} (after refresh), stopping retries."
                     )
                     if chat is not None and message_id is not None:
                         try:
@@ -1916,6 +2172,13 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
                         reason=f"Insufficient balance (have {available}, need {stake_required}).",
                     )
                 )
+                _finalize_placement_outcome(
+                    resolved,
+                    chat,
+                    message_id,
+                    PlacementOutcomeReason.SKIPPED_BALANCE,
+                    detail="insufficient balance",
+                )
                 return
             if (available - stake_required) < min_stake_allowed:
                 await log_message(
@@ -1923,6 +2186,13 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
                         resolved,
                         reason=f"Remaining balance would drop below min_stake ({min_stake_allowed}).",
                     )
+                )
+                _finalize_placement_outcome(
+                    resolved,
+                    chat,
+                    message_id,
+                    PlacementOutcomeReason.SKIPPED_BALANCE,
+                    detail="balance reserve below min_stake",
                 )
                 return
 
@@ -1949,39 +2219,75 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
     # Inject confidence level from config into bet_info for bookie odds selection
     resolved["_confidence"] = cfg.get("confidence", "high")
 
-    # ---- Odds tolerance check: reject if selected odds are too far below tip odds ----
-    tip_odds = resolved.get("odds")
-    api_odds = resolved.get("api_odds")
-    feed_odds = resolved.get("feed_odds")
-    odds_tolerance = float(cfg.get("odds_tolerance", 0.0) or 0.0)
-    
-    if tip_odds and odds_tolerance >= 0:
-        try:
-            tip_val = float(tip_odds)
-            api_val = float(api_odds)
-            if api_val < tip_val - odds_tolerance:
-                ctx = format_bet_context(resolved)
-                ctx_part = f" {ctx}" if ctx else ""
-                await log_message(
-                    f"⚠️ API odds ({api_val}) too far below tip odds ({tip_val}), "
-                    f"tolerance={odds_tolerance}. Skipping bet.{ctx_part}"
-                )
-                return
-        except (ValueError, TypeError):
-            pass
+    # Dry-run (plan Phase 1): re-read the flag here and make it AUTHORITATIVE,
+    # overwriting whatever enqueue_bet_placement stamped on `resolved`.
+    #
+    # This function is reachable without passing through that choke point -- it is
+    # the queue worker's place_fn (telegram_bot.py:688) and the retry ladders call
+    # it too -- so a job can be enqueued while dry-run is off and executed after
+    # the operator turns it on. Only setting the flag when dry-run is True would
+    # leave that job's stale False in place: real money moves during a diagnostic
+    # mode while the suppression flag (read fresh from config) discards the
+    # markers, leaving no trace at all. Assigning unconditionally makes the two
+    # impossible to disagree.
+    dry = dry_run_enabled(cfg)
+    resolved["_dry_run"] = dry
+    suppress_state_writes(dry)
+    if dry:
+        decision = DecisionRecord(tip_text=str(original_message or "")).absorb(resolved)
+        resolved["_decision"] = decision
+        await log_message(
+            f"ðŸ§ª DRY RUN â€” would place {resolved.get('stake')} on "
+            f"{resolved.get('ao_home') or resolved.get('home')} vs "
+            f"{resolved.get('ao_away') or resolved.get('away')} @ {resolved.get('api_odds')}"
+        )
+
+    # ---- Odds tolerance check: fail closed when it cannot be evaluated ----
+    # F33: missing/unparsable API odds (None, "", "nan", "inf") used to slip
+    # through `except (ValueError, TypeError): pass` and the bet was placed at
+    # an unverified price. Any failure to evaluate the check is now a skip.
+    tip_val = _as_finite_odds(resolved.get("odds"))
+    odds_tolerance = _as_finite_odds(cfg.get("odds_tolerance", 0.0) or 0.0)
+    if (
+        tip_val is not None
+        and tip_val > 0
+        and odds_tolerance is not None
+        and odds_tolerance >= 0
+    ):
+        api_val = _as_finite_odds(resolved.get("api_odds"))
+        if api_val is None or api_val < tip_val - odds_tolerance:
+            ctx = format_bet_context(resolved)
+            ctx_part = f" {ctx}" if ctx else ""
+            await log_message(
+                f"API odds ({api_val}) too far below tip odds ({tip_val}), "
+                f"tolerance={odds_tolerance}; skipping bet.{ctx_part}"
+            )
+            _finalize_placement_outcome(
+                resolved,
+                chat,
+                message_id,
+                PlacementOutcomeReason.SKIPPED_TOLERANCE,
+                detail="api odds below tolerance",
+            )
+            return
 
     # Always guard against double-placement: check running bets and the prior
     # attempt's placement reference. force_incoming/outgoing only bypass the
     # ingress signature dedup (allowing re-processing of seen tips), NOT this
-    # check — re-placing a bet that is already on the book is never intended.
+    # check â€” re-placing a bet that is already on the book is never intended.
     try:
-        is_duplicate = (
-            await asyncio.to_thread(is_duplicate_running_bet, client_api, resolved)
-            or await asyncio.to_thread(_last_attempt_already_placed, client_api, resolved)
+        _guard = combine_guard_results(
+            await asyncio.to_thread(is_duplicate_running_bet, client_api, resolved),
+            await asyncio.to_thread(_last_attempt_already_placed, client_api, resolved),
         )
-        if is_duplicate:
+        if guard_blocks(_guard, cfg):
+            if _guard is GuardResult.UNKNOWN:
+                await log_message(
+                    f"Duplicate check inconclusive on event {resolved['eventId']}; "
+                    "skipping (fail-closed on unknown guard)."
+                )
             await log_message(
-                f"⚠️ Duplicate bet detected on event {resolved['eventId']}, skipping..."
+                f"âš ï¸ Duplicate bet detected on event {resolved['eventId']}, skipping..."
             )
             # Mark this message as processed to prevent catch-up from retrying it again
             if chat is not None and message_id is not None:
@@ -1997,7 +2303,7 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
                 pass
             return
     except Exception as dup_check_exc:
-        await log_message(f"⚠️ Running bet duplicate check failed: {dup_check_exc}")
+        await log_message(f"âš ï¸ Running bet duplicate check failed: {dup_check_exc}")
 
     try:
         # Balance check before placing the bet
@@ -2017,6 +2323,13 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
                     reason=f"Insufficient balance (have {available}, need {stake_required}).",
                 )
             )
+            _finalize_placement_outcome(
+                resolved,
+                chat,
+                message_id,
+                PlacementOutcomeReason.SKIPPED_BALANCE,
+                detail="insufficient balance",
+            )
             return
         if (available - stake_required) < min_stake_allowed:
             await log_message(
@@ -2024,6 +2337,13 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
                     resolved,
                     reason=f"Remaining balance would drop below min_stake ({min_stake_allowed}).",
                 )
+            )
+            _finalize_placement_outcome(
+                resolved,
+                chat,
+                message_id,
+                PlacementOutcomeReason.SKIPPED_BALANCE,
+                detail="balance reserve below min_stake",
             )
             return
 
@@ -2041,8 +2361,8 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
         # Check if bet placement was successful by looking for success indicators
         def _is_bet_successful(st: dict) -> bool:
             # Treat bookmaker status as primary truth:
-            # - ACCEPTED → definitely successful
-            # - PENDING_ACCEPTANCE → request reached the book and is in-progress; do NOT re-send
+            # - ACCEPTED â†’ definitely successful
+            # - PENDING_ACCEPTANCE â†’ request reached the book and is in-progress; do NOT re-send
             status = str(st.get("betStatus") or st.get("status") or "").strip().upper()
             if status in {"ACCEPTED", "PENDING_ACCEPTANCE"}:
                 return True
@@ -2061,9 +2381,16 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
             Before any re-take/retry placement, confirm via API whether bet is already placed
             (running bets OR the prior attempt's placement reference).
             """
-            if await asyncio.to_thread(_bet_already_placed, client_api, resolved):
+            _guard = await asyncio.to_thread(_bet_already_placed, client_api, resolved)
+            if guard_blocks(_guard, cfg):
+                if _guard is GuardResult.UNKNOWN:
+                    await log_message(
+                        f"Guard for event {resolved.get('eventId')} inconclusive; "
+                        "skipping re-take (fail-closed on unknown guard)."
+                    )
+                    return True
                 await log_message(
-                    f"⚠️ Bet already placed for event {resolved.get('eventId')} ({note}), skipping re-take."
+                    f"âš ï¸ Bet already placed for event {resolved.get('eventId')} ({note}), skipping re-take."
                 )
                 if chat is not None and message_id is not None:
                     try:
@@ -2159,6 +2486,26 @@ def run() -> None:
     cfg = load_config()
     env = load_env()
 
+    # Dry-run (plan Phase 1): arm state suppression before anything else runs.
+    # enqueue_bet_placement re-applies this on every placement, but arming it
+    # here means no startup-time or catch-up path can write a bet marker while
+    # dry-run is active. Reads are unaffected, so the dedup guards still see
+    # existing markers.
+    suppress_state_writes(dry_run_enabled(cfg))
+    if dry_run_enabled(cfg):
+        # print(), not log_message(): the Telegram sink is not connected yet
+        # this early, and log_message is a coroutine -- calling it bare from a
+        # sync function would build a never-awaited coroutine, so the banner
+        # would never be delivered and the only symptom would be a RuntimeWarning
+        # that scrolled past before anyone read it. print() is the established
+        # pre-loop pattern here (see the startup balance check below). The same
+        # banner is awaited inside send_startup_help() once the sink is live.
+        print("ðŸ§ª DRY RUN active â€” PlaceBet is stubbed and no bet markers are written.")
+
+    # M3: event-loop stall monitor (plan Â§1.3). Started before any blocking work
+    # so the startup path's own stalls are measured rather than assumed absent.
+    _stall_monitor = EventLoopStallMonitor()
+
     client_api = AsianOddsClient(
         env.asianodds.username,
         env.asianodds.password,
@@ -2184,24 +2531,24 @@ def run() -> None:
         currency = summary["currency"]
         bal_label = f"{available} {currency}".strip() if currency else str(available)
         if available < float(cfg.get("min_stake", 0.0)):
-            print(f"⚠️ Available credit {bal_label} is below min_stake {cfg.get('min_stake')}.")
+            print(f"âš ï¸ Available credit {bal_label} is below min_stake {cfg.get('min_stake')}.")
         else:
-            print(f"💰 Available credit: {bal_label}, Outstanding: {outstanding}.")
+            print(f"ðŸ’° Available credit: {bal_label}, Outstanding: {outstanding}.")
     except Exception as e:
         err = str(e)
-        print(f"⚠️ Failed to fetch balance at startup: {err}")
+        print(f"âš ï¸ Failed to fetch balance at startup: {err}")
         if "Invalid userid or password" in err:
             print(
-                "   → Check ASIANODDS_USERNAME and ASIANODDS_PASSWORD in .env.\n"
-                "   → Use your plain AsianOdds API password (not an MD5 hash).\n"
-                "   → API credentials are not the same as the website login — "
+                "   â†’ Check ASIANODDS_USERNAME and ASIANODDS_PASSWORD in .env.\n"
+                "   â†’ Use your plain AsianOdds API password (not an MD5 hash).\n"
+                "   â†’ API credentials are not the same as the website login â€” "
                 "ask AsianOdds support for API access if needed."
             )
         elif "DNS lookup failed" in err or "getaddrinfo failed" in err:
             print(
-                "   → Your PC could not resolve webapi.asianodds88.com.\n"
-                "   → Check internet, restart router, run: ipconfig /flushdns\n"
-                "   → Try Google DNS (8.8.8.8) or Cloudflare DNS (1.1.1.1) in Windows network settings."
+                "   â†’ Your PC could not resolve webapi.asianodds88.com.\n"
+                "   â†’ Check internet, restart router, run: ipconfig /flushdns\n"
+                "   â†’ Try Google DNS (8.8.8.8) or Cloudflare DNS (1.1.1.1) in Windows network settings."
             )
 
     client = TelegramClient("session_asianodds", env.telegram.api_id, env.telegram.api_hash)
@@ -2210,7 +2557,7 @@ def run() -> None:
         try:
             peer, err = _require_peer("TELEGRAM_CHANNEL", env.telegram.channel)
             if peer is None:
-                print(err or "⚠️ TELEGRAM_CHANNEL invalid; cannot send log message.")
+                print(err or "âš ï¸ TELEGRAM_CHANNEL invalid; cannot send log message.")
                 return
             await client.send_message(peer, message)
         except Exception:
@@ -2248,12 +2595,12 @@ def run() -> None:
                     if t:
                         looks_like_tip = bool(
                             re.search(r"\bPARI\b|\bPRONO\b|\bML\b|\bHDP\b|\bTotal\s+Points\b|\bMise\b|@\s*[0-9]", t, re.IGNORECASE)
-                            or ("\U0001F3BE" in t)  # 🎾
-                            or ("\u26BD" in t)      # ⚽
-                            or ("\U0001F3C0" in t)  # 🏀
+                            or ("\U0001F3BE" in t)  # ðŸŽ¾
+                            or ("\u26BD" in t)      # âš½
+                            or ("\U0001F3C0" in t)  # ðŸ€
                         )
                     if looks_like_tip:
-                        await log_message("ℹ️ Outgoing message ignored (sent by this Telegram account). If you want the bot to process pasted/forwarded tips you send, use `/forceoutgoing on`.")
+                        await log_message("â„¹ï¸ Outgoing message ignored (sent by this Telegram account). If you want the bot to process pasted/forwarded tips you send, use `/forceoutgoing on`.")
                 except Exception:
                     pass
                 return
@@ -2273,67 +2620,67 @@ def run() -> None:
                 try:
                     stake = float(parts[1])
                     if stake < cfg["min_stake"]:
-                        await event.reply(f"⚠️ Minimum stake is {cfg['min_stake']} EUR.")
+                        await event.reply(f"âš ï¸ Minimum stake is {cfg['min_stake']} EUR.")
                     elif "max_stake" in cfg and stake > cfg["max_stake"]:
-                        await event.reply(f"⚠️ Maximum stake is {cfg['max_stake']} EUR.")
+                        await event.reply(f"âš ï¸ Maximum stake is {cfg['max_stake']} EUR.")
                     else:
                         cfg["base_stake"] = stake
                         save_config(cfg)
-                        await event.reply(f"✅ Base stake updated to €{stake}")
+                        await event.reply(f"âœ… Base stake updated to â‚¬{stake}")
                 except ValueError:
-                    await event.reply("⚠️ Invalid stake amount.")
+                    await event.reply("âš ï¸ Invalid stake amount.")
                 return
 
             elif cmd == "/minstake" and len(parts) > 1:
                 try:
                     min_stake = float(parts[1])
                     if "max_stake" in cfg and min_stake > cfg["max_stake"]:
-                        await event.reply("⚠️ Minimum stake cannot be higher than maximum stake.")
+                        await event.reply("âš ï¸ Minimum stake cannot be higher than maximum stake.")
                     else:
                         cfg["min_stake"] = min_stake
                         save_config(cfg)
-                        await event.reply(f"✅ Minimum stake updated to €{min_stake}")
+                        await event.reply(f"âœ… Minimum stake updated to â‚¬{min_stake}")
                 except ValueError:
-                    await event.reply("⚠️ Invalid number.")
+                    await event.reply("âš ï¸ Invalid number.")
                 return
 
             elif cmd == "/maxstake" and len(parts) > 1:
                 try:
                     max_stake = float(parts[1])
                     if "min_stake" in cfg and max_stake < cfg["min_stake"]:
-                        await event.reply("⚠️ Maximum stake cannot be lower than minimum stake.")
+                        await event.reply("âš ï¸ Maximum stake cannot be lower than minimum stake.")
                     else:
                         cfg["max_stake"] = max_stake
                         save_config(cfg)
-                        await event.reply(f"✅ Maximum stake updated to €{max_stake}")
+                        await event.reply(f"âœ… Maximum stake updated to â‚¬{max_stake}")
                 except ValueError:
-                    await event.reply("⚠️ Invalid number.")
+                    await event.reply("âš ï¸ Invalid number.")
                 return
 
             elif cmd == "/minunit" and len(parts) > 1:
                 try:
                     min_unit = float(parts[1])
                     if "max_unit" in cfg and min_unit > cfg["max_unit"]:
-                        await event.reply("⚠️ Minimum unit cannot be higher than maximum unit.")
+                        await event.reply("âš ï¸ Minimum unit cannot be higher than maximum unit.")
                     else:
                         cfg["min_unit"] = min_unit
                         save_config(cfg)
-                        await event.reply(f"✅ Minimum unit updated to {min_unit}")
+                        await event.reply(f"âœ… Minimum unit updated to {min_unit}")
                 except ValueError:
-                    await event.reply("⚠️ Invalid number.")
+                    await event.reply("âš ï¸ Invalid number.")
                 return
 
             elif cmd == "/maxunit" and len(parts) > 1:
                 try:
                     max_unit = float(parts[1])
                     if "min_unit" in cfg and max_unit < cfg["min_unit"]:
-                        await event.reply("⚠️ Maximum unit cannot be lower than minimum unit.")
+                        await event.reply("âš ï¸ Maximum unit cannot be lower than minimum unit.")
                     else:
                         cfg["max_unit"] = max_unit
                         save_config(cfg)
-                        await event.reply(f"✅ Maximum unit updated to {max_unit}")
+                        await event.reply(f"âœ… Maximum unit updated to {max_unit}")
                 except ValueError:
-                    await event.reply("⚠️ Invalid number.")
+                    await event.reply("âš ï¸ Invalid number.")
                 return
 
             elif cmd == "/sports" and len(parts) > 1:
@@ -2382,26 +2729,26 @@ def run() -> None:
                     cfg["allow_basketball"] = True
                     cfg["allow_rugby_union"] = True
                 else:
-                    await event.reply("⚠️ Use: /sports tennis | soccer | football | basketball | rugby | rugbyunion | both | all")
+                    await event.reply("âš ï¸ Use: /sports tennis | soccer | football | basketball | rugby | rugbyunion | both | all")
                     return
                 save_config(cfg)
                 await event.reply(
-                    f"✅ Sports updated: Tennis={cfg['allow_tennis']} Soccer={cfg['allow_soccer']} Football={cfg['allow_football']} Basketball={cfg['allow_basketball']} RugbyUnion={cfg.get('allow_rugby_union', True)}"
+                    f"âœ… Sports updated: Tennis={cfg['allow_tennis']} Soccer={cfg['allow_soccer']} Football={cfg['allow_football']} Basketball={cfg['allow_basketball']} RugbyUnion={cfg.get('allow_rugby_union', True)}"
                 )
                 return
 
             elif cmd in ("/leagues", "/league"):
-                usage = "⚠️ Use: /leagues <tennis|soccer|football|basketball|rugby|rugbyunion> [filter]"
+                usage = "âš ï¸ Use: /leagues <tennis|soccer|football|basketball|rugby|rugbyunion> [filter]"
                 if len(parts) < 2:
                     await event.reply(usage)
                     return
 
                 sport_key = parts[1].lower()
                 sport_map = {
-                    "tennis": ("Tennis", _get_sport_id(client_api, "tennis", 33)),
-                    "soccer": ("Soccer", _get_sport_id(client_api, "soccer", 29)),
-                    "football": ("Soccer", _get_sport_id(client_api, "soccer", 29)),
-                    "basketball": ("Basketball", _get_sport_id(client_api, "basketball", 4)),
+                    "tennis": ("Tennis", _get_sport_id(client_api, "tennis")),
+                    "soccer": ("Soccer", _get_sport_id(client_api, "soccer")),
+                    "football": ("Soccer", _get_sport_id(client_api, "soccer")),
+                    "basketball": ("Basketball", _get_sport_id(client_api, "basketball")),
                     "rugby": ("Rugby Union", _get_sport_id(client_api, "rugby union")),
                     "rugbyunion": ("Rugby Union", _get_sport_id(client_api, "rugby union")),
                     "rugby_union": ("Rugby Union", _get_sport_id(client_api, "rugby union")),
@@ -2413,7 +2760,7 @@ def run() -> None:
 
                 sport_label, sport_id = sport_entry
                 if not sport_id:
-                    await event.reply("⚠️ Rugby Union is not available in your current AsianOdds API sports list.")
+                    await event.reply("âš ï¸ Rugby Union is not available in your current AsianOdds API sports list.")
                     return
                 filter_text = " ".join(parts[2:]).strip().lower()
                 temp_path = None
@@ -2422,7 +2769,7 @@ def run() -> None:
                     leagues_resp = await asyncio.to_thread(client_api.get_leagues, sport_id)
                     leagues = leagues_resp.get("leagues") or leagues_resp.get("league") or []
                     if not leagues:
-                        await event.reply(f"⚠️ No leagues found for {sport_label}.")
+                        await event.reply(f"âš ï¸ No leagues found for {sport_label}.")
                         return
 
                     league_rows = []
@@ -2441,12 +2788,12 @@ def run() -> None:
 
                     if not dedup:
                         if filter_text:
-                            await event.reply(f"⚠️ No leagues matched '{filter_text}' for {sport_label}.")
+                            await event.reply(f"âš ï¸ No leagues matched '{filter_text}' for {sport_label}.")
                         else:
-                            await event.reply(f"⚠️ No leagues found for {sport_label}.")
+                            await event.reply(f"âš ï¸ No leagues found for {sport_label}.")
                         return
 
-                    lines = [f"🏟️ Leagues for {sport_label} ({len(dedup)} found):"]
+                    lines = [f"ðŸŸï¸ Leagues for {sport_label} ({len(dedup)} found):"]
                     for lid, name in sorted(dedup.items(), key=lambda kv: (str(kv[1]).lower(), kv[0])):
                         lines.append(f"- {name} (ID: {lid})")
 
@@ -2458,13 +2805,13 @@ def run() -> None:
                         await client.send_file(
                             event.chat_id,
                             temp_path,
-                            caption=f"🏟️ Leagues for {sport_label}",
+                            caption=f"ðŸŸï¸ Leagues for {sport_label}",
                             reply_to=event.id,
                         )
                     else:
                         await event.reply(output)
                 except Exception as exc:
-                    await event.reply(f"⚠️ Failed to fetch leagues for {sport_label}: {exc}")
+                    await event.reply(f"âš ï¸ Failed to fetch leagues for {sport_label}: {exc}")
                 finally:
                     if temp_path and os.path.exists(temp_path):
                         try:
@@ -2480,7 +2827,7 @@ def run() -> None:
                 #   /bettype list
                 if len(parts) <= 1:
                     await event.reply(
-                        "⚠️ Use:\n"
+                        "âš ï¸ Use:\n"
                         "- /bettype prematch | live | both\n"
                         "- /bettype <tennis|soccer|football|basketball|rugby|rugbyunion> prematch | live | both | clear\n"
                         "- /bettype list"
@@ -2503,8 +2850,8 @@ def run() -> None:
                 if sub == "list":
                     bts = cfg.get("bettype_by_sport") or {}
                     lines = [
-                        f"🎲 Global bettype: Pre-match={cfg['allow_prematch']} Live={cfg['allow_live']}",
-                        "🎯 Per-sport overrides:",
+                        f"ðŸŽ² Global bettype: Pre-match={cfg['allow_prematch']} Live={cfg['allow_live']}",
+                        "ðŸŽ¯ Per-sport overrides:",
                     ]
                     if isinstance(bts, dict) and bts:
                         for k in sorted(bts.keys()):
@@ -2527,7 +2874,7 @@ def run() -> None:
                         cfg["allow_live"] = True
                     save_config(cfg)
                     await event.reply(
-                        f"✅ Global bettype updated: Pre-match={cfg['allow_prematch']} Live={cfg['allow_live']}"
+                        f"âœ… Global bettype updated: Pre-match={cfg['allow_prematch']} Live={cfg['allow_live']}"
                     )
                     return
 
@@ -2541,22 +2888,22 @@ def run() -> None:
                     if sport_key in {"rugby", "rugbyunion", "rugby_union"}:
                         sport_key = "rugby_union"
                     if sport_key not in {"tennis", "soccer", "basketball", "rugby_union"}:
-                        await event.reply("⚠️ Unknown sport. Use: tennis | soccer | football | basketball | rugby | rugbyunion")
+                        await event.reply("âš ï¸ Unknown sport. Use: tennis | soccer | football | basketball | rugby | rugbyunion")
                         return
                     if choice == "clear":
                         cfg["bettype_by_sport"].pop(sport_key, None)
                         save_config(cfg)
-                        await event.reply(f"✅ Cleared per-sport bettype override for {sport_key}.")
+                        await event.reply(f"âœ… Cleared per-sport bettype override for {sport_key}.")
                         return
                     if choice not in {"prematch", "live", "both"}:
-                        await event.reply("⚠️ Use: prematch | live | both | clear")
+                        await event.reply("âš ï¸ Use: prematch | live | both | clear")
                         return
                     cfg["bettype_by_sport"][sport_key] = choice
                     save_config(cfg)
-                    await event.reply(f"✅ Per-sport bettype updated: {sport_key} = {choice}")
+                    await event.reply(f"âœ… Per-sport bettype updated: {sport_key} = {choice}")
                     return
 
-                await event.reply("⚠️ Use: /bettype prematch | live | both  OR  /bettype <sport> <prematch|live|both|clear>  OR  /bettype list")
+                await event.reply("âš ï¸ Use: /bettype prematch | live | both  OR  /bettype <sport> <prematch|live|both|clear>  OR  /bettype list")
                 return
 
             elif cmd == "/odds" and len(parts) > 1:
@@ -2564,34 +2911,34 @@ def run() -> None:
                     tol = float(parts[1])
                     cfg["odds_tolerance"] = tol
                     save_config(cfg)
-                    await event.reply(f"✅ Odds tolerance updated to {tol}")
+                    await event.reply(f"âœ… Odds tolerance updated to {tol}")
                 except ValueError:
-                    await event.reply("⚠️ Invalid number.")
+                    await event.reply("âš ï¸ Invalid number.")
                 return
 
             elif cmd == "/minglobalodds":
                 if len(parts) == 1:
                     cur = float(cfg.get("global_min_odds", 1.15))
                     await event.reply(
-                        f"📊 Global minimum odds: {cur}\n"
-                        f"(Tips below this are ignored; API price must be ≥ max(this, tipster text min). "
+                        f"ðŸ“Š Global minimum odds: {cur}\n"
+                        f"(Tips below this are ignored; API price must be â‰¥ max(this, tipster text min). "
                         f"Send `/minglobalodds 1.20` to change, or `/minglobalodds 0` to disable.)"
                     )
                     return
                 try:
                     v = float(parts[1])
                 except ValueError:
-                    await event.reply("⚠️ Invalid number. Example: /minglobalodds 1.15")
+                    await event.reply("âš ï¸ Invalid number. Example: /minglobalodds 1.15")
                     return
                 if v < 0:
-                    await event.reply("⚠️ Use a non-negative value, or 0 to disable the global floor.")
+                    await event.reply("âš ï¸ Use a non-negative value, or 0 to disable the global floor.")
                     return
                 cfg["global_min_odds"] = v
                 save_config(cfg)
                 if v == 0:
-                    await event.reply("✅ Global minimum odds disabled (only tipster text mins apply).")
+                    await event.reply("âœ… Global minimum odds disabled (only tipster text mins apply).")
                 else:
-                    await event.reply(f"✅ Global minimum odds set to {v}")
+                    await event.reply(f"âœ… Global minimum odds set to {v}")
                 return
 
             elif cmd == "/channelodds" and len(parts) >= 3:
@@ -2601,7 +2948,7 @@ def run() -> None:
                     value = float(parts[-1])
                     raw_channel_key = " ".join(parts[1:-1]).strip()
                     if not raw_channel_key:
-                        await event.reply("⚠️ Usage: /channelodds <channel> <tolerance>")
+                        await event.reply("âš ï¸ Usage: /channelodds <channel> <tolerance>")
                         return
 
                     cfg.setdefault("channel_settings", {})
@@ -2611,7 +2958,7 @@ def run() -> None:
                     channel_settings: Dict[str, Any] = cfg["channel_settings"]
                     canonical_key, aliases, normalized_identifier = await _resolve_channel_settings_keys(client, raw_channel_key)
                     if not canonical_key:
-                        await event.reply("⚠️ Usage: /channelodds <channel> <tolerance>")
+                        await event.reply("âš ï¸ Usage: /channelodds <channel> <tolerance>")
                         return
 
                     keys_to_set = [canonical_key, *aliases]
@@ -2622,15 +2969,15 @@ def run() -> None:
 
                     save_config(cfg)
                     note = f" (from {normalized_identifier})" if normalized_identifier and normalized_identifier != canonical_key else ""
-                    await event.reply(f"✅ {canonical_key}{note} odds tolerance set to {value}")
+                    await event.reply(f"âœ… {canonical_key}{note} odds tolerance set to {value}")
                 except ValueError:
-                    await event.reply("⚠️ Invalid number.")
+                    await event.reply("âš ï¸ Invalid number.")
                 return
 
             elif cmd == "/channeloddslist":
                 channel_settings = cfg.get("channel_settings") or {}
                 if not isinstance(channel_settings, dict) or not channel_settings:
-                    await event.reply("ℹ️ No channel settings configured.")
+                    await event.reply("â„¹ï¸ No channel settings configured.")
                     return
 
                 rows: list[str] = []
@@ -2638,13 +2985,13 @@ def run() -> None:
                     if not isinstance(settings, dict):
                         continue
                     if "odds_tolerance" in settings:
-                        rows.append(f"🔹 *{ch_key}* → {settings.get('odds_tolerance')}")
+                        rows.append(f"ðŸ”¹ *{ch_key}* â†’ {settings.get('odds_tolerance')}")
 
                 if not rows:
-                    await event.reply("ℹ️ No per-channel odds tolerance overrides configured.")
+                    await event.reply("â„¹ï¸ No per-channel odds tolerance overrides configured.")
                     return
 
-                response = "🎯 *Per-Channel Odds Tolerance Overrides:*\n\n" + "\n".join(rows)
+                response = "ðŸŽ¯ *Per-Channel Odds Tolerance Overrides:*\n\n" + "\n".join(rows)
                 await event.reply(response, parse_mode="markdown")
                 return
 
@@ -2652,7 +2999,7 @@ def run() -> None:
                 raw_channel_key = " ".join(parts[1:]).strip()
                 channel_settings = cfg.get("channel_settings") or {}
                 if not isinstance(channel_settings, dict) or not channel_settings:
-                    await event.reply("ℹ️ No channel settings configured.")
+                    await event.reply("â„¹ï¸ No channel settings configured.")
                     return
 
                 canonical_key, aliases, normalized_identifier = await _resolve_channel_settings_keys(client, raw_channel_key)
@@ -2678,9 +3025,9 @@ def run() -> None:
                     cfg["channel_settings"] = channel_settings
                     save_config(cfg)
                     note = f" (from {normalized_identifier})" if normalized_identifier and normalized_identifier != canonical_key else ""
-                    await event.reply(f"✅ Removed per-channel odds tolerance override for: {canonical_key}{note}")
+                    await event.reply(f"âœ… Removed per-channel odds tolerance override for: {canonical_key}{note}")
                 else:
-                    await event.reply("⚠️ No odds tolerance override found for that channel. Use /channeloddslist to see keys.")
+                    await event.reply("âš ï¸ No odds tolerance override found for that channel. Use /channeloddslist to see keys.")
                 return
 
             elif cmd == "/tipsterodds" and len(parts) >= 3:
@@ -2699,15 +3046,15 @@ def run() -> None:
 
                     cfg["tipster_settings"][tipster]["odds_tolerance"] = value
                     save_config(cfg)
-                    await event.reply(f"✅ {tipster} odds tolerance set to {value}")
+                    await event.reply(f"âœ… {tipster} odds tolerance set to {value}")
                 except ValueError:
-                    await event.reply("⚠️ Invalid number.")
+                    await event.reply("âš ï¸ Invalid number.")
                 return
 
             elif cmd == "/tipsteroddslist":
                 tipster_settings = cfg.get("tipster_settings", {})
                 if not isinstance(tipster_settings, dict) or not tipster_settings:
-                    await event.reply("ℹ️ No tipster settings configured.")
+                    await event.reply("â„¹ï¸ No tipster settings configured.")
                     return
 
                 rows: list[str] = []
@@ -2715,13 +3062,13 @@ def run() -> None:
                     if not isinstance(settings, dict):
                         continue
                     if "odds_tolerance" in settings:
-                        rows.append(f"🔹 *{tipster}* → {settings.get('odds_tolerance')}")
+                        rows.append(f"ðŸ”¹ *{tipster}* â†’ {settings.get('odds_tolerance')}")
 
                 if not rows:
-                    await event.reply("ℹ️ No tipster-specific odds tolerance overrides configured.")
+                    await event.reply("â„¹ï¸ No tipster-specific odds tolerance overrides configured.")
                     return
 
-                response = "🎯 *Tipster Odds Tolerance Overrides:*\n\n" + "\n".join(rows)
+                response = "ðŸŽ¯ *Tipster Odds Tolerance Overrides:*\n\n" + "\n".join(rows)
                 await event.reply(response, parse_mode="markdown")
                 return
 
@@ -2729,50 +3076,60 @@ def run() -> None:
                 tipster = parts[1]
                 tipster_settings = cfg.get("tipster_settings", {})
                 if not isinstance(tipster_settings, dict) or tipster not in tipster_settings:
-                    await event.reply("⚠️ Tipster not found. Use /tipsterlist to see configured tipsters.")
+                    await event.reply("âš ï¸ Tipster not found. Use /tipsterlist to see configured tipsters.")
                     return
 
                 settings = tipster_settings.get(tipster)
                 if not isinstance(settings, dict) or "odds_tolerance" not in settings:
-                    await event.reply("ℹ️ No odds tolerance override set for that tipster.")
+                    await event.reply("â„¹ï¸ No odds tolerance override set for that tipster.")
                     return
 
                 del settings["odds_tolerance"]
                 tipster_settings[tipster] = settings
                 cfg["tipster_settings"] = tipster_settings
                 save_config(cfg)
-                await event.reply(f"✅ Removed odds tolerance override for tipster: {tipster}")
+                await event.reply(f"âœ… Removed odds tolerance override for tipster: {tipster}")
                 return
 
             elif cmd == "/catchup" and len(parts) > 1:
                 choice = parts[1].lower()
                 if choice in ["on", "true", "1", "yes"]:
                     ok = _update_env_file("CATCH_UP", "true")
-                    msg = "✅ Catch-up enabled on startup."
+                    msg = "âœ… Catch-up enabled on startup."
                 elif choice in ["off", "false", "0", "no"]:
                     ok = _update_env_file("CATCH_UP", "false")
-                    msg = "✅ Catch-up disabled on startup."
+                    msg = "âœ… Catch-up disabled on startup."
                 else:
-                    await event.reply("⚠️ Usage: /catchup <on|off>")
+                    await event.reply("âš ï¸ Usage: /catchup <on|off>")
                     return
-                await event.reply(msg + "\n⚠️ Restart bot to apply changes.")
+                await event.reply(msg + "\nâš ï¸ Restart bot to apply changes.")
                 return
 
             elif cmd == "/catchuplimit" and len(parts) > 1:
                 try:
                     limit = int(parts[1])
                     if limit < 0:
-                        await event.reply("⚠️ Limit must be non-negative.")
+                        await event.reply("âš ï¸ Limit must be non-negative.")
                         return
                     ok = _update_env_file("CATCH_UP_LIMIT", str(limit))
-                    await event.reply(f"✅ Catch-up limit set to {limit}.\n⚠️ Restart bot to apply changes.")
+                    await event.reply(f"âœ… Catch-up limit set to {limit}.\nâš ï¸ Restart bot to apply changes.")
                 except ValueError:
-                    await event.reply("⚠️ Usage: /catchuplimit <number>")
+                    await event.reply("âš ï¸ Usage: /catchuplimit <number>")
                 return
 
             elif cmd == "/showconfig":
                 cfg_text = json.dumps(cfg, indent=2)
-                await event.reply(f"📌 Current Config:\n<pre>{cfg_text}</pre>", parse_mode="html")
+                await event.reply(f"ðŸ“Œ Current Config:\n<pre>{cfg_text}</pre>", parse_mode="html")
+                return
+
+            elif cmd == "/metrics":
+                # Plan Â§1.3. Read-only: reports M1/M2/M3/M9/M10 from the
+                # in-process registry. No network call, so it stays usable when
+                # the API is the thing that is broken.
+                try:
+                    await event.reply(format_metrics_report())
+                except Exception as exc:
+                    await event.reply(f"âš ï¸ Metrics unavailable: {exc}")
                 return
 
             elif cmd == "/balance":
@@ -2786,7 +3143,7 @@ def run() -> None:
                         else str(summary["credit"])
                     )
                     await event.reply(
-                        f"💰 *Account Summary:*\n"
+                        f"ðŸ’° *Account Summary:*\n"
                         f"Credit: {credit_line}\n"
                         f"Outstanding: {summary['outstanding']}\n"
                         f"Today P&L: {summary['today_pnl']}\n"
@@ -2794,7 +3151,7 @@ def run() -> None:
                         parse_mode="markdown",
                     )
                 except Exception as exc:
-                    await event.reply(f"⚠️ Balance check failed: {exc}")
+                    await event.reply(f"âš ï¸ Balance check failed: {exc}")
                 return
 
             elif cmd == "/bets":
@@ -2807,9 +3164,9 @@ def run() -> None:
                         all_data = await asyncio.to_thread(client_api.get_bets)
                         all_bets = client_api.parse_running_bets(all_data)
                         if not all_bets:
-                            await event.reply("📋 No bets found.")
+                            await event.reply("ðŸ“‹ No bets found.")
                         else:
-                            lines = [f"📋 *Recent Bets ({len(all_bets)}):*\n"]
+                            lines = [f"ðŸ“‹ *Recent Bets ({len(all_bets)}):*\n"]
                             for i, b in enumerate(all_bets[:20], 1):
                                 home = b.get("HomeName", "?")
                                 away = b.get("AwayName", "?")
@@ -2822,20 +3179,20 @@ def run() -> None:
                                 hdp = b.get("HdpOrGoal", "")
                                 ref = b.get("ReferenceNumber", "")
                                 
-                                status_icon = "✅" if status == "Won" else "❌" if status in ("Lost", "Rejected") else "⏳"
+                                status_icon = "âœ…" if status == "Won" else "âŒ" if status in ("Lost", "Rejected") else "â³"
                                 hdp_str = f" ({hdp})" if hdp else ""
-                                ref_str = f"\n   🏷️ Ref: {ref}" if ref else ""
+                                ref_str = f"\n   ðŸ·ï¸ Ref: {ref}" if ref else ""
                                 
                                 lines.append(
                                     f"{i}. {home} vs {away}\n"
-                                    f"   📌 {bet_type}{hdp_str} | 📈 {odds} | 💰 {stake}\n"
-                                    f"   🏦 {bookie} | {status_icon} {status} | {league}{ref_str}"
+                                    f"   ðŸ“Œ {bet_type}{hdp_str} | ðŸ“ˆ {odds} | ðŸ’° {stake}\n"
+                                    f"   ðŸ¦ {bookie} | {status_icon} {status} | {league}{ref_str}"
                                 )
                             if len(all_bets) > 20:
                                 lines.append(f"\n... and {len(all_bets) - 20} more")
                             await event.reply("\n".join(lines), parse_mode="markdown")
                     else:
-                        lines = [f"📋 *Running Bets ({len(running_bets)}):*\n"]
+                        lines = [f"ðŸ“‹ *Running Bets ({len(running_bets)}):*\n"]
                         for i, b in enumerate(running_bets[:20], 1):
                             home = b.get("HomeName", "?")
                             away = b.get("AwayName", "?")
@@ -2848,18 +3205,18 @@ def run() -> None:
                             ref = b.get("ReferenceNumber", "")
                             
                             hdp_str = f" ({hdp})" if hdp else ""
-                            ref_str = f"\n   🏷️ Ref: {ref}" if ref else ""
+                            ref_str = f"\n   ðŸ·ï¸ Ref: {ref}" if ref else ""
                             
                             lines.append(
                                 f"{i}. {home} vs {away}\n"
-                                f"   📌 {bet_type}{hdp_str} | 📈 {odds} | 💰 {stake}\n"
-                                f"   🏦 {bookie} | {league}{ref_str}"
+                                f"   ðŸ“Œ {bet_type}{hdp_str} | ðŸ“ˆ {odds} | ðŸ’° {stake}\n"
+                                f"   ðŸ¦ {bookie} | {league}{ref_str}"
                             )
                         if len(running_bets) > 20:
                             lines.append(f"\n... and {len(running_bets) - 20} more")
                         await event.reply("\n".join(lines), parse_mode="markdown")
                 except Exception as exc:
-                    await event.reply(f"⚠️ Failed to get bets: {exc}")
+                    await event.reply(f"âš ï¸ Failed to get bets: {exc}")
                 return
 
             elif cmd == "/queuestatus":
@@ -2874,7 +3231,7 @@ def run() -> None:
                 except Exception as exc:
                     is_maint, maint_reason = False, str(exc)
                 lines = [
-                    "📥 *Bet queue status*",
+                    "ðŸ“¥ *Bet queue status*",
                     f"Queue: {'enabled' if enabled else 'disabled'}",
                     f"Waiting: {qsize} bet(s)",
                     f"Paused for maintenance: {'yes' if (paused or is_maint) else 'no'}",
@@ -2893,12 +3250,12 @@ def run() -> None:
                     bets = await asyncio.to_thread(client_api.get_non_running_bet_list)
                     text = _format_bet_list_message(
                         bets,
-                        title="📋 *Non-Running Bets*",
-                        empty_text="📋 No non-running bets found.",
+                        title="ðŸ“‹ *Non-Running Bets*",
+                        empty_text="ðŸ“‹ No non-running bets found.",
                     )
                     await event.reply(text, parse_mode="markdown")
                 except Exception as exc:
-                    await event.reply(f"⚠️ Failed to get non-running bets: {exc}")
+                    await event.reply(f"âš ï¸ Failed to get non-running bets: {exc}")
                 return
 
             elif cmd == "/settledbets":
@@ -2906,21 +3263,21 @@ def run() -> None:
                     bets = await asyncio.to_thread(client_api.get_settled_bet_list)
                     text = _format_bet_list_message(
                         bets,
-                        title="📋 *Settled Bets*",
+                        title="ðŸ“‹ *Settled Bets*",
                         empty_text=(
-                            "📋 No settled bets found in the last non-running batch "
+                            "ðŸ“‹ No settled bets found in the last non-running batch "
                             "(Won/Lost/Void). Try `/nonrunningbets` for rejected/pending."
                         ),
                     )
                     await event.reply(text, parse_mode="markdown")
                 except Exception as exc:
-                    await event.reply(f"⚠️ Failed to get settled bets: {exc}")
+                    await event.reply(f"âš ï¸ Failed to get settled bets: {exc}")
                 return
 
             elif cmd in ("/historystatement", "/statement"):
                 from_dt, to_dt, bookies_arg, err = _parse_history_statement_date_range(parts[1:])
                 if err:
-                    await event.reply(f"⚠️ {err}")
+                    await event.reply(f"âš ï¸ {err}")
                     return
                 bookies = (bookies_arg or client_api.default_bookies or "all").strip()
                 if bookies.upper() == "ALL":
@@ -2931,7 +3288,7 @@ def run() -> None:
                 to_label = to_dt.strftime("%Y-%m-%d")
                 try:
                     status_msg = await event.reply(
-                        f"⏳ Fetching history statement {from_label} → {to_label}…"
+                        f"â³ Fetching history statement {from_label} â†’ {to_label}â€¦"
                     )
                     data = await asyncio.to_thread(
                         client_api.get_history_statement,
@@ -2951,7 +3308,7 @@ def run() -> None:
                     else:
                         await event.reply(text, parse_mode="markdown")
                 except Exception as exc:
-                    await event.reply(f"⚠️ Failed to fetch history statement: {exc}")
+                    await event.reply(f"âš ï¸ Failed to fetch history statement: {exc}")
                 return
 
             elif cmd == "/exportwagers":
@@ -2989,10 +3346,10 @@ def run() -> None:
                     try:
                         days = int(days_raw)
                     except ValueError:
-                        await event.reply("⚠️ Usage: /exportwagers [days<=30] [running|settled|all] or /exportwagers YYYY-MM-DD YYYY-MM-DD [running|settled|all]")
+                        await event.reply("âš ï¸ Usage: /exportwagers [days<=30] [running|settled|all] or /exportwagers YYYY-MM-DD YYYY-MM-DD [running|settled|all]")
                         return
                     if days <= 0 or days > max_span_days:
-                        await event.reply(f"⚠️ Days must be between 1 and {max_span_days}.")
+                        await event.reply(f"âš ï¸ Days must be between 1 and {max_span_days}.")
                         return
                     to_dt = datetime.now(timezone.utc)
                     from_dt = to_dt - timedelta(days=days)
@@ -3000,34 +3357,34 @@ def run() -> None:
                     from_dt = _parse_date(args_only[0])
                     to_dt = _parse_date(args_only[1])
                     if not from_dt or not to_dt:
-                        await event.reply("⚠️ Dates must be in YYYY-MM-DD format.")
+                        await event.reply("âš ï¸ Dates must be in YYYY-MM-DD format.")
                         return
                     if from_dt > to_dt:
-                        await event.reply("⚠️ From-date must be before to-date.")
+                        await event.reply("âš ï¸ From-date must be before to-date.")
                         return
                     if (to_dt - from_dt).days > max_span_days:
-                        await event.reply(f"⚠️ Date range cannot exceed {max_span_days} days.")
+                        await event.reply(f"âš ï¸ Date range cannot exceed {max_span_days} days.")
                         return
                     # Extend to include the entire to-date
                     to_dt = to_dt + timedelta(days=1) - timedelta(seconds=1)
                 else:
-                    await event.reply("⚠️ Usage: /exportwagers [days<=30] [running|settled|all] [excel|json] or /exportwagers YYYY-MM-DD YYYY-MM-DD [running|settled|all] [excel|json]")
+                    await event.reply("âš ï¸ Usage: /exportwagers [days<=30] [running|settled|all] [excel|json] or /exportwagers YYYY-MM-DD YYYY-MM-DD [running|settled|all] [excel|json]")
                     return
 
                 now_utc = datetime.now(timezone.utc)
                 if to_dt > now_utc:
-                    await event.reply("⚠️ To-date cannot be in the future.")
+                    await event.reply("âš ï¸ To-date cannot be in the future.")
                     return
                 if from_dt > to_dt:
-                    await event.reply("⚠️ From-date must be before to-date.")
+                    await event.reply("âš ï¸ From-date must be before to-date.")
                     return
 
                 status_msg = None
                 temp_path = None
                 try:
-                    range_desc = f"{from_dt.strftime(fmt_input)} → {to_dt.strftime(fmt_input)}"
+                    range_desc = f"{from_dt.strftime(fmt_input)} â†’ {to_dt.strftime(fmt_input)}"
                     list_desc = betlist_choice.capitalize()
-                    status_msg = await event.reply(f"⏳ Fetching {list_desc.lower()} wager history for {range_desc} ({output_style})...")
+                    status_msg = await event.reply(f"â³ Fetching {list_desc.lower()} wager history for {range_desc} ({output_style})...")
                     bets_payload = await asyncio.to_thread(
                         client_api.get_bets,
                         betlist=betlist_choice,
@@ -3045,20 +3402,20 @@ def run() -> None:
                             await client.send_file(
                                 event.chat_id,
                                 temp_path,
-                                caption=f"📄 Raw JSON wager data\nRange: {range_desc}\nType: {list_desc}",
+                                caption=f"ðŸ“„ Raw JSON wager data\nRange: {range_desc}\nType: {list_desc}",
                                 reply_to=event.id,
                             )
                         else:
                             await event.reply(f"```json\n{pretty}\n```", parse_mode="markdown")
                         if status_msg:
-                            await status_msg.edit("✅ Wager history JSON ready.")
+                            await status_msg.edit("âœ… Wager history JSON ready.")
                     else:
                         bets = _extract_bets_for_export(bets_payload)
                         with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
                             temp_path = tmp.name
                         export_bets_to_excel(bets, temp_path)
                         caption = (
-                            "📊 *Wager History Export*\n"
+                            "ðŸ“Š *Wager History Export*\n"
                             f"Range: {range_desc}\n"
                             f"Type: {list_desc}\n"
                             f"Rows: {len(bets)}"
@@ -3071,7 +3428,7 @@ def run() -> None:
                             reply_to=event.id,
                         )
                         if status_msg:
-                            await status_msg.edit("✅ Wager history ready.")
+                            await status_msg.edit("âœ… Wager history ready.")
                 except Exception as exc:
                     resp_detail = ""
                     resp = getattr(exc, "response", None)
@@ -3082,9 +3439,9 @@ def run() -> None:
                             if resp.text:
                                 resp_detail = f"\nAPI response text:\n{resp.text[:500]}"
                     if status_msg:
-                        await status_msg.edit(f"⚠️ Export failed: {exc}{resp_detail}")
+                        await status_msg.edit(f"âš ï¸ Export failed: {exc}{resp_detail}")
                     else:
-                        await event.reply(f"⚠️ Export failed: {exc}{resp_detail}")
+                        await event.reply(f"âš ï¸ Export failed: {exc}{resp_detail}")
                 finally:
                     if temp_path and os.path.exists(temp_path):
                         try:
@@ -3098,13 +3455,13 @@ def run() -> None:
                 if choice in ["on", "true", "1", "yes"]:
                     cfg["force_outgoing"] = True
                     save_config(cfg)
-                    await event.reply("✅ Force placing outgoing bet messages is now ON\n⚠️ Duplicate/running-bet checks will be bypassed for outgoing messages (balance checks remain).\n📤 Outgoing messages are never forwarded.")
+                    await event.reply("âœ… Force placing outgoing bet messages is now ON\nâš ï¸ Duplicate/running-bet checks will be bypassed for outgoing messages (balance checks remain).\nðŸ“¤ Outgoing messages are never forwarded.")
                 elif choice in ["off", "false", "0", "no"]:
                     cfg["force_outgoing"] = False
                     save_config(cfg)
-                    await event.reply("✅ Force placing outgoing bet messages is now OFF")
+                    await event.reply("âœ… Force placing outgoing bet messages is now OFF")
                 else:
-                    await event.reply("⚠️ Usage: /forceoutgoing <on|off>")
+                    await event.reply("âš ï¸ Usage: /forceoutgoing <on|off>")
                 return
 
             elif cmd == "/retry" and len(parts) >= 3:
@@ -3112,14 +3469,14 @@ def run() -> None:
                     attempts = int(parts[1])
                     minutes = float(parts[2])
                     if attempts < 0 or minutes < 0:
-                        await event.reply("⚠️ Attempts and minutes must be non-negative.")
+                        await event.reply("âš ï¸ Attempts and minutes must be non-negative.")
                     else:
                         cfg["retry_attempts"] = attempts
                         cfg["retry_interval_minutes"] = minutes
                         save_config(cfg)
-                        await event.reply(f"✅ Retry configured: attempts={attempts}, every={minutes} minute(s)")
+                        await event.reply(f"âœ… Retry configured: attempts={attempts}, every={minutes} minute(s)")
                 except ValueError:
-                    await event.reply("⚠️ Usage: /retry <attempts> <minutes>")
+                    await event.reply("âš ï¸ Usage: /retry <attempts> <minutes>")
                 return
 
             elif cmd == "/betretry" and len(parts) >= 3:
@@ -3127,14 +3484,14 @@ def run() -> None:
                     attempts = int(parts[1])
                     minutes = float(parts[2])
                     if attempts < 0 or minutes < 0:
-                        await event.reply("⚠️ Attempts and minutes must be non-negative.")
+                        await event.reply("âš ï¸ Attempts and minutes must be non-negative.")
                     else:
                         cfg["place_result_retry_attempts"] = attempts
                         cfg["place_result_retry_interval_minutes"] = minutes
                         save_config(cfg)
-                        await event.reply(f"✅ Bet retry configured: attempts={attempts}, every={minutes} minute(s)")
+                        await event.reply(f"âœ… Bet retry configured: attempts={attempts}, every={minutes} minute(s)")
                 except ValueError:
-                    await event.reply("⚠️ Usage: /betretry <attempts> <minutes>")
+                    await event.reply("âš ï¸ Usage: /betretry <attempts> <minutes>")
                 return
 
             elif cmd == "/forceincoming" and len(parts) > 1:
@@ -3142,13 +3499,13 @@ def run() -> None:
                 if choice in ["on", "true", "1", "yes"]:
                     cfg["force_incoming"] = True
                     save_config(cfg)
-                    await event.reply("✅ Force placing incoming bet messages is now ON\n⚠️ Duplicate/running-bet checks will be bypassed for incoming messages (balance checks remain).")
+                    await event.reply("âœ… Force placing incoming bet messages is now ON\nâš ï¸ Duplicate/running-bet checks will be bypassed for incoming messages (balance checks remain).")
                 elif choice in ["off", "false", "0", "no"]:
                     cfg["force_incoming"] = False
                     save_config(cfg)
-                    await event.reply("✅ Force placing incoming bet messages is now OFF")
+                    await event.reply("âœ… Force placing incoming bet messages is now OFF")
                 else:
-                    await event.reply("⚠️ Usage: /forceincoming <on|off>")
+                    await event.reply("âš ï¸ Usage: /forceincoming <on|off>")
                 return
 
             elif cmd == "/tipsterstake" and len(parts) >= 4:
@@ -3168,26 +3525,26 @@ def run() -> None:
                     
                     if stake_type == "base":
                         cfg["tipster_settings"][tipster]["base_stake"] = value
-                        await event.reply(f"✅ {tipster} base stake set to €{value}")
+                        await event.reply(f"âœ… {tipster} base stake set to â‚¬{value}")
                     elif stake_type == "min":
                         cfg["tipster_settings"][tipster]["min_stake"] = value
-                        await event.reply(f"✅ {tipster} minimum stake set to €{value}")
+                        await event.reply(f"âœ… {tipster} minimum stake set to â‚¬{value}")
                     elif stake_type == "max":
                         cfg["tipster_settings"][tipster]["max_stake"] = value
-                        await event.reply(f"✅ {tipster} maximum stake set to €{value}")
+                        await event.reply(f"âœ… {tipster} maximum stake set to â‚¬{value}")
                     elif stake_type == "minunit":
                         cfg["tipster_settings"][tipster]["min_unit"] = value
-                        await event.reply(f"✅ {tipster} minimum unit set to {value}")
+                        await event.reply(f"âœ… {tipster} minimum unit set to {value}")
                     elif stake_type == "maxunit":
                         cfg["tipster_settings"][tipster]["max_unit"] = value
-                        await event.reply(f"✅ {tipster} maximum unit set to {value}")
+                        await event.reply(f"âœ… {tipster} maximum unit set to {value}")
                     else:
-                        await event.reply("⚠️ Usage: /tipsterstake <tipster> <base|min|max|minunit|maxunit> <value>")
+                        await event.reply("âš ï¸ Usage: /tipsterstake <tipster> <base|min|max|minunit|maxunit> <value>")
                         return
                     
                     save_config(cfg)
                 except ValueError:
-                    await event.reply("⚠️ Invalid number.")
+                    await event.reply("âš ï¸ Invalid number.")
                 return
 
             elif cmd == "/channelstake" and len(parts) >= 4:
@@ -3198,7 +3555,7 @@ def run() -> None:
                     value = float(parts[-1])
                     raw_channel_key = " ".join(parts[1:-2]).strip()
                     if not raw_channel_key:
-                        await event.reply("⚠️ Usage: /channelstake <channel> <base|min|max|minunit|maxunit> <value>")
+                        await event.reply("âš ï¸ Usage: /channelstake <channel> <base|min|max|minunit|maxunit> <value>")
                         return
 
                     cfg.setdefault("channel_settings", {})
@@ -3208,7 +3565,7 @@ def run() -> None:
                     channel_settings: Dict[str, Any] = cfg["channel_settings"]
                     canonical_key, aliases, normalized_identifier = await _resolve_channel_settings_keys(client, raw_channel_key)
                     if not canonical_key:
-                        await event.reply("⚠️ Usage: /channelstake <channel> <base|min|max|minunit|maxunit> <value>")
+                        await event.reply("âš ï¸ Usage: /channelstake <channel> <base|min|max|minunit|maxunit> <value>")
                         return
 
                     # Store under canonical key, and also under alias keys so listener-forwarded
@@ -3224,60 +3581,60 @@ def run() -> None:
                             channel_settings[k]["base_stake"] = value
                         save_config(cfg)
                         note = f" (from {normalized_identifier})" if normalized_identifier and normalized_identifier != canonical_key else ""
-                        await event.reply(f"✅ {canonical_key}{note} base stake set to €{value}")
+                        await event.reply(f"âœ… {canonical_key}{note} base stake set to â‚¬{value}")
                     elif stake_type == "min":
                         for k in keys_to_set:
                             channel_settings[k]["min_stake"] = value
                         save_config(cfg)
                         note = f" (from {normalized_identifier})" if normalized_identifier and normalized_identifier != canonical_key else ""
-                        await event.reply(f"✅ {canonical_key}{note} minimum stake set to €{value}")
+                        await event.reply(f"âœ… {canonical_key}{note} minimum stake set to â‚¬{value}")
                     elif stake_type == "max":
                         for k in keys_to_set:
                             channel_settings[k]["max_stake"] = value
                         save_config(cfg)
                         note = f" (from {normalized_identifier})" if normalized_identifier and normalized_identifier != canonical_key else ""
-                        await event.reply(f"✅ {canonical_key}{note} maximum stake set to €{value}")
+                        await event.reply(f"âœ… {canonical_key}{note} maximum stake set to â‚¬{value}")
                     elif stake_type == "minunit":
                         for k in keys_to_set:
                             channel_settings[k]["min_unit"] = value
                         save_config(cfg)
                         note = f" (from {normalized_identifier})" if normalized_identifier and normalized_identifier != canonical_key else ""
-                        await event.reply(f"✅ {canonical_key}{note} minimum unit set to {value}")
+                        await event.reply(f"âœ… {canonical_key}{note} minimum unit set to {value}")
                     elif stake_type == "maxunit":
                         for k in keys_to_set:
                             channel_settings[k]["max_unit"] = value
                         save_config(cfg)
                         note = f" (from {normalized_identifier})" if normalized_identifier and normalized_identifier != canonical_key else ""
-                        await event.reply(f"✅ {canonical_key}{note} maximum unit set to {value}")
+                        await event.reply(f"âœ… {canonical_key}{note} maximum unit set to {value}")
                     else:
-                        await event.reply("⚠️ Usage: /channelstake <channel> <base|min|max|minunit|maxunit> <value>")
+                        await event.reply("âš ï¸ Usage: /channelstake <channel> <base|min|max|minunit|maxunit> <value>")
                 except ValueError:
-                    await event.reply("⚠️ Invalid number.")
+                    await event.reply("âš ï¸ Invalid number.")
                 return
 
             elif cmd == "/channelstakelist":
                 channel_settings = cfg.get("channel_settings") or {}
                 if not isinstance(channel_settings, dict) or not channel_settings:
-                    await event.reply("ℹ️ No channel stake overrides configured.")
+                    await event.reply("â„¹ï¸ No channel stake overrides configured.")
                     return
 
-                response = "🏷️ *Channel Stake Overrides:*\n\n"
+                response = "ðŸ·ï¸ *Channel Stake Overrides:*\n\n"
                 for ch_key, settings in channel_settings.items():
                     if not isinstance(settings, dict):
                         continue
                     parts_out: list[str] = []
                     if "base_stake" in settings:
-                        parts_out.append(f"base=€{settings.get('base_stake')}")
+                        parts_out.append(f"base=â‚¬{settings.get('base_stake')}")
                     if "min_stake" in settings:
-                        parts_out.append(f"min=€{settings.get('min_stake')}")
+                        parts_out.append(f"min=â‚¬{settings.get('min_stake')}")
                     if "max_stake" in settings:
-                        parts_out.append(f"max=€{settings.get('max_stake')}")
+                        parts_out.append(f"max=â‚¬{settings.get('max_stake')}")
                     if "min_unit" in settings:
                         parts_out.append(f"minunit={settings.get('min_unit')}")
                     if "max_unit" in settings:
                         parts_out.append(f"maxunit={settings.get('max_unit')}")
                     summary = ", ".join(parts_out) if parts_out else "(no stake fields set)"
-                    response += f"🔹 *{ch_key}*\n  {summary}\n\n"
+                    response += f"ðŸ”¹ *{ch_key}*\n  {summary}\n\n"
 
                 await event.reply(response, parse_mode="markdown")
                 return
@@ -3286,7 +3643,7 @@ def run() -> None:
                 raw_channel_key = " ".join(parts[1:]).strip()
                 channel_settings = cfg.get("channel_settings") or {}
                 if not isinstance(channel_settings, dict) or not channel_settings:
-                    await event.reply("ℹ️ No channel stake overrides configured.")
+                    await event.reply("â„¹ï¸ No channel stake overrides configured.")
                     return
 
                 canonical_key, aliases, normalized_identifier = await _resolve_channel_settings_keys(client, raw_channel_key)
@@ -3308,11 +3665,11 @@ def run() -> None:
                     save_config(cfg)
                     note = f" (from {normalized_identifier})" if normalized_identifier and normalized_identifier != canonical_key else ""
                     if len(removed) == 1:
-                        await event.reply(f"✅ Removed channel stake override for: {removed[0]}")
+                        await event.reply(f"âœ… Removed channel stake override for: {removed[0]}")
                     else:
-                        await event.reply(f"✅ Removed channel stake overrides for: {canonical_key}{note}\nRemoved keys: {', '.join(removed)}")
+                        await event.reply(f"âœ… Removed channel stake overrides for: {canonical_key}{note}\nRemoved keys: {', '.join(removed)}")
                 else:
-                    await event.reply("⚠️ Channel key not found in channel_settings. Use /channelstakelist to see keys.")
+                    await event.reply("âš ï¸ Channel key not found in channel_settings. Use /channelstakelist to see keys.")
                 return
 
             elif cmd == "/channelforward" and len(parts) >= 3:
@@ -3321,12 +3678,12 @@ def run() -> None:
                 mode_raw = parts[-1].strip().lower()
                 channel_key = " ".join(parts[1:-1]).strip()
                 if not channel_key:
-                    await event.reply("⚠️ Usage: /channelforward <channel> <all|bet>")
+                    await event.reply("âš ï¸ Usage: /channelforward <channel> <all|bet>")
                     return
 
                 allowed = {"all", "bet", "bets", "betonly", "bet-only", "tip", "tips", "tiponly", "tip-only"}
                 if mode_raw not in allowed:
-                    await event.reply("⚠️ Usage: /channelforward <channel> <all|bet>")
+                    await event.reply("âš ï¸ Usage: /channelforward <channel> <all|bet>")
                     return
 
                 mode = _normalize_forward_mode(mode_raw)
@@ -3335,19 +3692,19 @@ def run() -> None:
                     cfg["channel_forwarding"] = {}
                 cfg["channel_forwarding"][channel_key] = mode
                 save_config(cfg)
-                await event.reply(f"✅ {channel_key} forwarding mode set to: {mode}")
+                await event.reply(f"âœ… {channel_key} forwarding mode set to: {mode}")
                 return
 
             elif cmd == "/channelforwardlist":
                 channel_forwarding = cfg.get("channel_forwarding") or {}
                 if not isinstance(channel_forwarding, dict) or not channel_forwarding:
-                    await event.reply("ℹ️ No per-channel forwarding modes configured (default is bet-only).")
+                    await event.reply("â„¹ï¸ No per-channel forwarding modes configured (default is bet-only).")
                     return
 
-                response = "📤 *Per-Channel Forwarding Modes:*\n\n"
+                response = "ðŸ“¤ *Per-Channel Forwarding Modes:*\n\n"
                 for ch_key, mode_val in channel_forwarding.items():
                     mode = _normalize_forward_mode(mode_val if not isinstance(mode_val, dict) else mode_val.get("mode"))
-                    response += f"🔹 *{ch_key}* → `{mode}`\n"
+                    response += f"ðŸ”¹ *{ch_key}* â†’ `{mode}`\n"
                 await event.reply(response, parse_mode="markdown")
                 return
 
@@ -3355,30 +3712,30 @@ def run() -> None:
                 channel_key = " ".join(parts[1:]).strip()
                 channel_forwarding = cfg.get("channel_forwarding") or {}
                 if not isinstance(channel_forwarding, dict) or not channel_forwarding:
-                    await event.reply("ℹ️ No per-channel forwarding modes configured.")
+                    await event.reply("â„¹ï¸ No per-channel forwarding modes configured.")
                     return
 
                 if channel_key in channel_forwarding:
                     del channel_forwarding[channel_key]
                     cfg["channel_forwarding"] = channel_forwarding
                     save_config(cfg)
-                    await event.reply(f"✅ Removed per-channel forwarding mode for: {channel_key}")
+                    await event.reply(f"âœ… Removed per-channel forwarding mode for: {channel_key}")
                 else:
-                    await event.reply("⚠️ Channel key not found in channel_forwarding. Use /channelforwardlist to see keys.")
+                    await event.reply("âš ï¸ Channel key not found in channel_forwarding. Use /channelforwardlist to see keys.")
                 return
 
             elif cmd == "/tipsterlist":
                 tipster_settings = cfg.get("tipster_settings", {})
                 if not tipster_settings:
-                    await event.reply("📋 No tipster-specific settings configured.")
+                    await event.reply("ðŸ“‹ No tipster-specific settings configured.")
                     return
                 
-                response = "📋 *Configured Tipsters:*\n\n"
+                response = "ðŸ“‹ *Configured Tipsters:*\n\n"
                 for tipster, settings in tipster_settings.items():
-                    response += f"🔹 *{tipster}*\n"
-                    response += f"  Base Stake: €{settings.get('base_stake', 'N/A')}\n"
-                    response += f"  Min Stake: €{settings.get('min_stake', 'N/A')}\n"
-                    response += f"  Max Stake: €{settings.get('max_stake', 'N/A')}\n"
+                    response += f"ðŸ”¹ *{tipster}*\n"
+                    response += f"  Base Stake: â‚¬{settings.get('base_stake', 'N/A')}\n"
+                    response += f"  Min Stake: â‚¬{settings.get('min_stake', 'N/A')}\n"
+                    response += f"  Max Stake: â‚¬{settings.get('max_stake', 'N/A')}\n"
                     response += f"  Min Unit: {settings.get('min_unit', 'N/A')}\n"
                     response += f"  Max Unit: {settings.get('max_unit', 'N/A')}\n\n"
                 
@@ -3390,9 +3747,9 @@ def run() -> None:
                 if tipster in cfg.get("tipster_settings", {}):
                     del cfg["tipster_settings"][tipster]
                     save_config(cfg)
-                    await event.reply(f"✅ Removed tipster '{tipster}' settings")
+                    await event.reply(f"âœ… Removed tipster '{tipster}' settings")
                 else:
-                    await event.reply(f"⚠️ Tipster '{tipster}' not found in settings")
+                    await event.reply(f"âš ï¸ Tipster '{tipster}' not found in settings")
                 return
 
             elif cmd == "/setforwarder":
@@ -3400,7 +3757,7 @@ def run() -> None:
                 # Allow clearing with keywords: none, blank, clear, or empty
                 if raw_forwarders.lower() in ["none", "blank", "clear", ""]:
                     forwarders: list[str] = []
-                    message = "✅ Forwarder channels cleared (set to blank)\n⚠️ Restart bot to apply changes."
+                    message = "âœ… Forwarder channels cleared (set to blank)\nâš ï¸ Restart bot to apply changes."
                 else:
                     parsed = [_normalize_channel_identifier(ch) for ch in re.split(r"[,\s]+", raw_forwarders) if ch.strip()]
                     forwarders = []
@@ -3409,7 +3766,7 @@ def run() -> None:
                             continue
                         if ch not in forwarders:
                             forwarders.append(ch)
-                    message = f"✅ Forwarder channels set to: {', '.join(forwarders)}\n⚠️ Restart bot to apply changes."
+                    message = f"âœ… Forwarder channels set to: {', '.join(forwarders)}\nâš ï¸ Restart bot to apply changes."
 
                 forwarders_value = ",".join(forwarders)
                 # Write new multi-forwarder env var; keep legacy FORWARDER_CHANNEL in sync with the first value for backwards compatibility
@@ -3419,7 +3776,7 @@ def run() -> None:
                 if updated:
                     await event.reply(message)
                 else:
-                    await event.reply("⚠️ Failed to update .env file. Make sure it exists and is writable.")
+                    await event.reply("âš ï¸ Failed to update .env file. Make sure it exists and is writable.")
                 return
 
             elif cmd == "/setlistener":
@@ -3427,7 +3784,7 @@ def run() -> None:
                 # Allow clearing with keywords: none, blank, clear, or empty
                 if raw_listeners.lower() in ["none", "blank", "clear", ""]:
                     listeners: list[str] = []
-                    message = "✅ Listener channels cleared (set to blank)\n⚠️ Restart bot to apply changes."
+                    message = "âœ… Listener channels cleared (set to blank)\nâš ï¸ Restart bot to apply changes."
                 else:
                     parsed = [_normalize_channel_identifier(ch) for ch in re.split(r"[,\s]+", raw_listeners) if ch.strip()]
                     listeners = []
@@ -3436,7 +3793,7 @@ def run() -> None:
                             continue
                         if ch not in listeners:
                             listeners.append(ch)
-                    message = f"✅ Listener channels set to: {', '.join(listeners)}\n⚠️ Restart bot to apply changes."
+                    message = f"âœ… Listener channels set to: {', '.join(listeners)}\nâš ï¸ Restart bot to apply changes."
 
                 listeners_value = ",".join(listeners)
                 # Write new multi-listener env var; keep legacy LISTENER_CHANNEL in sync with the first value for backwards compatibility
@@ -3446,7 +3803,7 @@ def run() -> None:
                 if updated:
                     await event.reply(message)
                 else:
-                    await event.reply("⚠️ Failed to update .env file. Make sure it exists and is writable.")
+                    await event.reply("âš ï¸ Failed to update .env file. Make sure it exists and is writable.")
                 return
 
             elif cmd == "/setchannel":
@@ -3455,35 +3812,35 @@ def run() -> None:
                     # Allow clearing with keywords: none, blank, clear, or empty
                     if main_channel in ["none", "blank", "clear", ""]:
                         main_channel = ""
-                        message = "✅ Main channel cleared (set to blank)\n⚠️ Restart bot to apply changes."
+                        message = "âœ… Main channel cleared (set to blank)\nâš ï¸ Restart bot to apply changes."
                     else:
                         # Use original value if not a clearing keyword
                         main_channel = parts[1]
-                        message = f"✅ Main channel set to: {main_channel}\n⚠️ Restart bot to apply changes."
+                        message = f"âœ… Main channel set to: {main_channel}\nâš ï¸ Restart bot to apply changes."
                 else:
                     main_channel = ""
-                    message = "✅ Main channel cleared (set to blank)\n⚠️ Restart bot to apply changes."
+                    message = "âœ… Main channel cleared (set to blank)\nâš ï¸ Restart bot to apply changes."
                 
                 if _update_env_file("TELEGRAM_CHANNEL", main_channel):
                     await event.reply(message)
                 else:
-                    await event.reply("⚠️ Failed to update .env file. Make sure it exists and is writable.")
+                    await event.reply("âš ï¸ Failed to update .env file. Make sure it exists and is writable.")
                 return
 
             elif cmd == "/showchannels":
                 env_current = load_env()
-                response = "📡 *Channel Configuration:*\n\n"
-                response += f"👂 *Listener Channel (TELEGRAM_CHANNEL):* {env_current.telegram.channel or '(not set)'}\n"
+                response = "ðŸ“¡ *Channel Configuration:*\n\n"
+                response += f"ðŸ‘‚ *Listener Channel (TELEGRAM_CHANNEL):* {env_current.telegram.channel or '(not set)'}\n"
                 forwarders_display = ", ".join(env_current.telegram.forwarder_channels) if env_current.telegram.forwarder_channels else "(not set)"
-                response += f"📤 *Forwarder Channels:* {forwarders_display}\n"
+                response += f"ðŸ“¤ *Forwarder Channels:* {forwarders_display}\n"
                 listeners_display = ", ".join(env_current.telegram.listener_channels) if env_current.telegram.listener_channels else "(not set)"
-                response += f"👂 *Additional Listener Channels:* {listeners_display}\n"
-                response += f"📝 *Note:* TELEGRAM_CHANNEL is used for both listening to bets and sending log messages.\n"
+                response += f"ðŸ‘‚ *Additional Listener Channels:* {listeners_display}\n"
+                response += f"ðŸ“ *Note:* TELEGRAM_CHANNEL is used for both listening to bets and sending log messages.\n"
                 await event.reply(response, parse_mode="markdown")
                 return
 
             elif cmd == "/restart":
-                await event.reply("🔄 Restarting bot in 2 seconds...")
+                await event.reply("ðŸ”„ Restarting bot in 2 seconds...")
                 
                 async def restart_bot():
                     """Gracefully disconnect and restart the bot"""
@@ -3531,7 +3888,7 @@ def run() -> None:
         except Exception:
             current_chat = env.telegram.channel
         
-        # Bet messages — skip if already bet for this message id
+        # Bet messages â€” skip if already bet for this message id
         try:
             if has_bet_for_message(current_chat, int(event.message.id)):
                 # Still advance the last_id pointer
@@ -3606,7 +3963,7 @@ def run() -> None:
         for chat_id in catchup_channels:
             peer = _to_peer(chat_id)
             if peer is None:
-                await log_message(f"⚠️ Catch-up skipped; invalid chat id {chat_id}")
+                await log_message(f"âš ï¸ Catch-up skipped; invalid chat id {chat_id}")
                 continue
 
             # Get channel name for logging
@@ -3680,14 +4037,14 @@ def run() -> None:
                     processed_for_chat = True
                     any_processed = True
             except Exception as exc:
-                await log_message(f"⚠️ Catch-up skipped; could not read channel {channel_name}: {exc}")
+                await log_message(f"âš ï¸ Catch-up skipped; could not read channel {channel_name}: {exc}")
                 continue
 
             if processed_for_chat:
-                await log_message(f"✅ Catch-up completed for missed messages in {channel_name}")
+                await log_message(f"âœ… Catch-up completed for missed messages in {channel_name}")
 
         if any_processed:
-            await log_message("✅ Catch-up completed for missed messages")
+            await log_message("âœ… Catch-up completed for missed messages")
 
     print("AsianOdds bot started, waiting for messages...")
     client.start()
@@ -3711,9 +4068,9 @@ def run() -> None:
                 config_loader=load_config,
             )
         )
-        print(f"▶️  Feed mirror started (sports={tuple(mirror_sports)}, markets={tuple(mirror_markets)}, interval={mirror_interval}s)")
+        print(f"â–¶ï¸  Feed mirror started (sports={tuple(mirror_sports)}, markets={tuple(mirror_markets)}, interval={mirror_interval}s)")
     except Exception as exc:
-        print(f"⚠️ Could not start feed mirror: {exc}")
+        print(f"âš ï¸ Could not start feed mirror: {exc}")
 
     async def send_startup_help():
         # Hydrate per-channel alias keys so channel_settings/channel_forwarding work for forwarded messages too
@@ -3742,20 +4099,36 @@ def run() -> None:
             pass
 
         await catch_up_if_needed()
-        await log_message("🤖 Bot started and ready!")
+        # The dry-run banner is announced here as well as at the top of run():
+        # that print() cannot reach the operator if the bot is supervised (the
+        # banner is then the only record of which mode it booted in), and it does
+        # not fire at all if startup fails before the client connects.
+        if dry_run_enabled(cfg):
+            await log_message("ðŸ§ª DRY RUN active â€” PlaceBet is stubbed and no bet markers are written.")
+        await log_message("ðŸ¤– Bot started and ready!")
         peer, err = _require_peer("TELEGRAM_CHANNEL", env.telegram.channel)
         if peer is not None:
             try:
                 await _send_help_messages(client, peer)
             except Exception as exc:
-                await log_message(f"⚠️ Failed to send startup help to main channel: {exc}")
+                await log_message(f"âš ï¸ Failed to send startup help to main channel: {exc}")
         else:
-            await log_message(err or "⚠️ TELEGRAM_CHANNEL invalid; cannot send startup help.")
+            await log_message(err or "âš ï¸ TELEGRAM_CHANNEL invalid; cannot send startup help.")
 
+    # Armed before ANY startup work runs on the loop, because that work is
+    # exactly what M3 exists to measure: catch_up_if_needed() makes API calls and
+    # _hydrate_channel_rules_aliases() reads config, so the loop can stall for
+    # seconds there. create_task on a not-yet-running loop is legal -- the ticker
+    # simply begins on the first run_until_complete. Arming after
+    # run_until_complete() (as this did) left the startup stalls unmeasured
+    # while the comment claimed the opposite.
+    _stall_monitor.start(loop=client.loop)
     client.loop.run_until_complete(send_startup_help())
     client.run_until_disconnected()
 
-    # Stop the feed mirror poller cleanly (avoids "Task was destroyed but it is pending").
+    # Stop the stall monitor (M3) and the feed mirror poller cleanly, so neither
+    # leaves a pending task warning behind.
+    _stall_monitor.stop_sync()
     if mirror_task is not None:
         mirror_task.cancel()
         try:
@@ -3796,65 +4169,66 @@ def _chunk_telegram_text(text: str, max_len: int = _TELEGRAM_HELP_CHUNK_SIZE) ->
 def _help_sections() -> list[str]:
     return [
         (
-            "🤖 *Help / Commands* (1/3)\n\n"
-            "🧰 *General Management:*\n"
-            "❓ `/help` — Display this help message again\n"
-            "💰 `/balance` — Show current AsianOdds account balance\n"
-            "📋 `/bets` — Show running/pending bets\n"
-            "📥 `/queuestatus` — Bet queue size and maintenance pause state\n"
-            "📋 `/nonrunningbets` — All non-running bets (pending/rejected/settled)\n"
-            "✅ `/settledbets` — Settled only (Won/Lost/Void)\n"
-            "📋 `/showconfig` — Current configuration\n"
-            "📊 `/exportwagers [days|dates] [running|settled|all] [excel|json]` — Wager export (default 7d, max 30d span)\n"
-            "📒 `/historystatement [days] [bookies]` — Daily statement (default 7d)\n"
-            "📒 `/historystatement YYYY-MM-DD YYYY-MM-DD [bookies]` — Statement range (max 90d)\n\n"
-            "💰 *Betting Settings:*\n"
-            "💶 `/stake <value>` — Base stake (min €5)\n"
-            "📉 `/minstake` `/maxstake` — Stake limits\n"
-            "🔹 `/minunit` `/maxunit` — Unit limits\n"
-            "⚽ `/sports <tennis|soccer|football|basketball|rugby|rugbyunion|both|all>`\n"
-            "🏟️ `/leagues <sport> [filter]` — List leagues\n"
-            "🎲 `/bettype <prematch|live|both>` — Global pre-match vs live\n"
-            "🎲 `/bettype <sport> <prematch|live|both|clear>` — Per-sport bet type\n"
-            "🎲 `/bettype list` — Show bet type preferences\n"
-            "🎯 `/odds <tolerance>` — Odds tolerance (e.g. 0.05)\n"
-            "📊 `/minglobalodds [value]` — Global min odds (0 = off)"
+            "ðŸ¤– *Help / Commands* (1/3)\n\n"
+            "ðŸ§° *General Management:*\n"
+            "â“ `/help` â€” Display this help message again\n"
+            "ðŸ’° `/balance` â€” Show current AsianOdds account balance\n"
+            "ðŸ“ˆ `/metrics` â€” Request/latency counters, event-loop stall, placement p50/p95\n"
+            "ðŸ“‹ `/bets` â€” Show running/pending bets\n"
+            "ðŸ“¥ `/queuestatus` â€” Bet queue size and maintenance pause state\n"
+            "ðŸ“‹ `/nonrunningbets` â€” All non-running bets (pending/rejected/settled)\n"
+            "âœ… `/settledbets` â€” Settled only (Won/Lost/Void)\n"
+            "ðŸ“‹ `/showconfig` â€” Current configuration\n"
+            "ðŸ“Š `/exportwagers [days|dates] [running|settled|all] [excel|json]` â€” Wager export (default 7d, max 30d span)\n"
+            "ðŸ“’ `/historystatement [days] [bookies]` â€” Daily statement (default 7d)\n"
+            "ðŸ“’ `/historystatement YYYY-MM-DD YYYY-MM-DD [bookies]` â€” Statement range (max 90d)\n\n"
+            "ðŸ’° *Betting Settings:*\n"
+            "ðŸ’¶ `/stake <value>` â€” Base stake (min â‚¬5)\n"
+            "ðŸ“‰ `/minstake` `/maxstake` â€” Stake limits\n"
+            "ðŸ”¹ `/minunit` `/maxunit` â€” Unit limits\n"
+            "âš½ `/sports <tennis|soccer|football|basketball|rugby|rugbyunion|both|all>`\n"
+            "ðŸŸï¸ `/leagues <sport> [filter]` â€” List leagues\n"
+            "ðŸŽ² `/bettype <prematch|live|both>` â€” Global pre-match vs live\n"
+            "ðŸŽ² `/bettype <sport> <prematch|live|both|clear>` â€” Per-sport bet type\n"
+            "ðŸŽ² `/bettype list` â€” Show bet type preferences\n"
+            "ðŸŽ¯ `/odds <tolerance>` â€” Odds tolerance (e.g. 0.05)\n"
+            "ðŸ“Š `/minglobalodds [value]` â€” Global min odds (0 = off)"
         ),
         (
-            "🤖 *Help / Commands* (2/3)\n\n"
-            "📡 *Channel Management:*\n"
-            "📢 `/setchannel [channel|none]` — Main channel (listen + log)\n"
-            "📤 `/setforwarder [channels|none]` — Forwarder channel(s)\n"
-            "👂 `/setlistener [channels|none]` — Extra listener channel(s)\n"
-            "📡 `/showchannels` — Show channel config\n\n"
-            "🏷️ *Channel Overrides & Forwarding:*\n"
-            "💰 `/channelstake <channel> <base|min|max|minunit|maxunit> <value>`\n"
-            "📋 `/channelstakelist` — List channel stake overrides\n"
-            "🗑️ `/channelstakeremove <channel>`\n"
-            "🎯 `/channelodds <channel> <tolerance>`\n"
-            "📋 `/channeloddslist` — List channel odds overrides\n"
-            "🗑️ `/channeloddsremove <channel>`\n"
-            "📤 `/channelforward <channel> <all|bet>`\n"
-            "📋 `/channelforwardlist`\n"
-            "🗑️ `/channelforwardremove <channel>`"
+            "ðŸ¤– *Help / Commands* (2/3)\n\n"
+            "ðŸ“¡ *Channel Management:*\n"
+            "ðŸ“¢ `/setchannel [channel|none]` â€” Main channel (listen + log)\n"
+            "ðŸ“¤ `/setforwarder [channels|none]` â€” Forwarder channel(s)\n"
+            "ðŸ‘‚ `/setlistener [channels|none]` â€” Extra listener channel(s)\n"
+            "ðŸ“¡ `/showchannels` â€” Show channel config\n\n"
+            "ðŸ·ï¸ *Channel Overrides & Forwarding:*\n"
+            "ðŸ’° `/channelstake <channel> <base|min|max|minunit|maxunit> <value>`\n"
+            "ðŸ“‹ `/channelstakelist` â€” List channel stake overrides\n"
+            "ðŸ—‘ï¸ `/channelstakeremove <channel>`\n"
+            "ðŸŽ¯ `/channelodds <channel> <tolerance>`\n"
+            "ðŸ“‹ `/channeloddslist` â€” List channel odds overrides\n"
+            "ðŸ—‘ï¸ `/channeloddsremove <channel>`\n"
+            "ðŸ“¤ `/channelforward <channel> <all|bet>`\n"
+            "ðŸ“‹ `/channelforwardlist`\n"
+            "ðŸ—‘ï¸ `/channelforwardremove <channel>`"
         ),
         (
-            "🤖 *Help / Commands* (3/3)\n\n"
-            "🎯 *Tipster Management:*\n"
-            "💰 `/tipsterstake <tipster> <base|min|max|minunit|maxunit> <value>`\n"
-            "🎯 `/tipsterodds <tipster> <tolerance>`\n"
-            "📋 `/tipsteroddslist` — List tipster odds overrides\n"
-            "🗑️ `/tipsteroddsremove <tipster>`\n"
-            "📋 `/tipsterlist` — List tipsters\n"
-            "🗑️ `/tipsterremove <tipster>`\n\n"
-            "🛠️ *System Management:*\n"
-            "✉️ `/forceoutgoing <on|off>` — Place outgoing tips\n"
-            "🚨 `/forceincoming <on|off>` — Place incoming (skip duplicate check)\n"
-            "⏪ `/catchup <on|off>` — Catch-up on startup\n"
-            "🔢 `/catchuplimit <n>` — Catch-up scan limit\n"
-            "🔁 `/retry <attempts> <minutes>` — Event/line resolve retry\n"
-            "🔄 `/betretry <attempts> <minutes>` — Placement retry\n"
-            "🔄 `/restart` — Restart bot\n\n"
+            "ðŸ¤– *Help / Commands* (3/3)\n\n"
+            "ðŸŽ¯ *Tipster Management:*\n"
+            "ðŸ’° `/tipsterstake <tipster> <base|min|max|minunit|maxunit> <value>`\n"
+            "ðŸŽ¯ `/tipsterodds <tipster> <tolerance>`\n"
+            "ðŸ“‹ `/tipsteroddslist` â€” List tipster odds overrides\n"
+            "ðŸ—‘ï¸ `/tipsteroddsremove <tipster>`\n"
+            "ðŸ“‹ `/tipsterlist` â€” List tipsters\n"
+            "ðŸ—‘ï¸ `/tipsterremove <tipster>`\n\n"
+            "ðŸ› ï¸ *System Management:*\n"
+            "âœ‰ï¸ `/forceoutgoing <on|off>` â€” Place outgoing tips\n"
+            "ðŸš¨ `/forceincoming <on|off>` â€” Place incoming (skip duplicate check)\n"
+            "âª `/catchup <on|off>` â€” Catch-up on startup\n"
+            "ðŸ”¢ `/catchuplimit <n>` â€” Catch-up scan limit\n"
+            "ðŸ” `/retry <attempts> <minutes>` â€” Event/line resolve retry\n"
+            "ðŸ”„ `/betretry <attempts> <minutes>` â€” Placement retry\n"
+            "ðŸ”„ `/restart` â€” Restart bot\n\n"
             "_Tip: adjust settings anytime to fine-tune your strategy._"
         ),
     ]

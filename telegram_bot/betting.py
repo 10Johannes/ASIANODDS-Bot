@@ -1,10 +1,13 @@
 from __future__ import annotations
 import json
+import math
 import time
 import uuid
 from typing import Any, Dict, Literal, Optional, Tuple
 
 from .api import AsianOddsClient
+from .metrics import record_placement
+from .dry_run import synthetic_place_result, synthetic_placement_reference
 
 PlacementOutcome = Literal["accepted", "rejected", "pending", "timeout"]
 
@@ -56,6 +59,60 @@ def _get_odds_index(odds_name: str, game_type: str) -> int:
         elif odds_name == "UnderOdds":
             return 1
     return 0
+
+
+# ---------------------------------------------------------------------------
+# F36 -- one market-type -> game-type mapping, with no default
+# ---------------------------------------------------------------------------
+# The parser can emit exactly these market_type strings (parser.py). Anything
+# else is unknown and must NOT become a handicap bet: an unrecognised market
+# placed as "H" is a bet on a different market than the tip named. Callers turn
+# None into a skip (dry_run.SKIP_REASONS "MARKET_TYPE_UNRESOLVED"), never a
+# default.
+GAME_TYPE_BY_MARKET: Dict[str, str] = {
+    "ml match": "X",
+    "ml set 1": "X",
+    "hdp match": "H",
+    "hdp set 1": "H",
+    "total points match": "O",
+    "team total points match": "O",
+}
+
+
+class UnresolvedMarketError(ValueError):
+    """Raised when a bet's market_type has no known game type.
+
+    The pre-F36 code defaulted such a market to Handicap, which silently bet a
+    different market than the tip named. Failing closed is the only safe option:
+    we cannot place the tip's market and must not place another one.
+    """
+
+
+def derive_game_type(market_type: Any) -> Optional[str]:
+    """Return the AsianOdds game type for a parser ``market_type``, or ``None``.
+
+    ``None`` means unknown; it is never a synonym for "H". This is the single
+    mapping shared by the resolver, ``build_place_bet_payload`` and
+    ``get_placement_info`` so a market cannot mean one thing on the placement
+    path and another in the duplicate guard.
+    """
+    if market_type is None:
+        return None
+    return GAME_TYPE_BY_MARKET.get(str(market_type).strip().lower())
+
+
+def derive_odds_name(game_type: str, bet_info: Dict[str, Any]) -> str:
+    """Return the OddsName slot for the selected side of a known game type."""
+    if game_type == "X":
+        selection = bet_info.get("selection_type")
+        if selection == "draw":
+            return "DrawOdds"
+        return "HomeOdds" if selection == "home" else "AwayOdds"
+    if game_type == "O":
+        side = (bet_info.get("side") or bet_info.get("selection_type", "OVER")).upper()
+        return "OverOdds" if side == "OVER" else "UnderOdds"
+    return "HomeOdds" if bet_info.get("selection_type") == "home" else "AwayOdds"
+
 
 
 def _apply_confidence_filter(bookie_odds: str, confidence: str) -> str:
@@ -118,37 +175,17 @@ def build_place_bet_payload(bet_info: Dict[str, Any]) -> Dict[str, Any]:
     """
     market = (bet_info.get("market_type") or "").lower()
     sport_id = bet_info.get("sportId", 1)  # Default to Football (1)
-    
-    # Determine GameType and OddsName based on market type
-    if market in ("ml match", "ml set 1"):
-        game_type = "X"  # 1X2/Moneyline
-        if bet_info.get("selection_type") == "draw":
-            odds_name = "DrawOdds"
-        elif bet_info.get("selection_type") == "home":
-            odds_name = "HomeOdds"
-        else:
-            odds_name = "AwayOdds"
-    elif market in ("hdp match", "hdp set 1"):
-        game_type = "H"  # Handicap
-        if bet_info.get("selection_type") == "home":
-            odds_name = "HomeOdds"
-        else:
-            odds_name = "AwayOdds"
-    elif market in ("total points match", "team total points match"):
-        game_type = "O"  # OverUnder
-        side = (bet_info.get("side") or bet_info.get("selection_type", "OVER")).upper()
-        if side == "OVER":
-            odds_name = "OverOdds"
-        else:
-            odds_name = "UnderOdds"
-    else:
-        # Default to Handicap
-        game_type = "H"
-        if bet_info.get("selection_type") == "home":
-            odds_name = "HomeOdds"
-        else:
-            odds_name = "AwayOdds"
-    
+
+    # F36: game type comes from the one shared mapping (also used by the resolver
+    # and get_placement_info). An unrecognised market is a hard error -- never a
+    # quiet handicap, which would bet a different market than the tip named.
+    game_type = bet_info.get("gameType") or derive_game_type(bet_info.get("market_type"))
+    if game_type not in ("H", "O", "X"):
+        raise UnresolvedMarketError(
+            f"unrecognised market_type {bet_info.get('market_type')!r}"
+        )
+    odds_name = derive_odds_name(game_type, bet_info)
+
     # Determine if full time or half time
     is_full_time = 1
     if market in ("hdp set 1", "ml set 1"):
@@ -223,6 +260,42 @@ def build_place_bet_payload(bet_info: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
+def _as_finite_odds(value: Any) -> Optional[float]:
+    """Parse ``value`` as a float, or ``None`` when it is missing or not finite.
+
+    float("nan") and float("inf") parse successfully but compare against
+    nothing (``nan < x`` is False), so they would silently defeat any odds
+    comparison. Callers treat ``None`` as "cannot verify the price" and fail
+    closed (skip the bet) -- §3.3 F33.
+    """
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
+def _parse_selected_odds(payload: Dict[str, Any]) -> Optional[float]:
+    """Extract the odds the payload will actually send from ``bookie_odds``.
+
+    ``BookieOdds`` is ``"BOOKIE:ODDS,BOOKIE:ODDS,..."``; the first pair is the
+    primary price the payload carries (that is the price the confidence filter
+    selected). A plain numeric string ("1.333") is also accepted. Returns
+    ``None`` when there is nothing comparable (empty/malformed ``bookie_odds``
+    or a non-finite price) so callers fail closed instead of betting a price
+    the tolerance check could not evaluate.
+    """
+    bookie_odds = (payload or {}).get("bookie_odds")
+    if not bookie_odds:
+        return None
+    first_pair = str(bookie_odds).strip().split(",")[0]
+    if ":" in first_pair:
+        return _as_finite_odds(first_pair.split(":", 1)[1].strip())
+    return _as_finite_odds(first_pair)
+
+
 def place_bet(client: AsianOddsClient, bet_info: Dict[str, Any]) -> Dict[str, Any]:
     """
     Place a bet using the AsianOdds API.
@@ -230,21 +303,43 @@ def place_bet(client: AsianOddsClient, bet_info: Dict[str, Any]) -> Dict[str, An
     Steps:
     1. Get placement info (current odds, min/max stake)
     2. Place the bet
+
+    When ``bet_info["_dry_run"]`` is truthy the PlaceBet call is replaced by an
+    inert synthetic result (see dry_run.py). This is the single choke point for
+    every real placement in the codebase, so intercepting here is sufficient --
+    no other call site needs to know about dry-run.
     """
     payload = build_place_bet_payload(bet_info)
+
+    if bet_info.get("_dry_run"):
+        # Deliberately returns before client.place_bet, so the transport records
+        # zero PlaceBet calls in dry-run. That is the property
+        # test_dryrun_makes_no_place_bet_call asserts.
+        return synthetic_place_result(
+            game_id=payload.get("game_id"),
+            stake=payload.get("amount"),
+            reference=synthetic_placement_reference(),
+        )
     
     try:
-        result = client.place_bet(
-            game_id=payload["game_id"],
-            game_type=payload["game_type"],
-            is_full_time=payload["is_full_time"],
-            market_type_id=payload["market_type_id"],
-            odds_name=payload["odds_name"],
-            sports_type=payload["sports_type"],
-            bookie_odds=payload["bookie_odds"],
-            amount=payload["amount"],
-            place_bet_id=payload["place_bet_id"],
-        )
+        # M9: time the placement call itself. Deliberately not timing dry-run,
+        # which returns above and never reaches the API -- a dry-run placement
+        # has no latency and recording one would corrupt the percentile.
+        started = time.perf_counter()
+        try:
+            result = client.place_bet(
+                game_id=payload["game_id"],
+                game_type=payload["game_type"],
+                is_full_time=payload["is_full_time"],
+                market_type_id=payload["market_type_id"],
+                odds_name=payload["odds_name"],
+                sports_type=payload["sports_type"],
+                bookie_odds=payload["bookie_odds"],
+                amount=payload["amount"],
+                place_bet_id=payload["place_bet_id"],
+            )
+        finally:
+            record_placement((time.perf_counter() - started) * 1000.0)
         # Save the full response for debugging
         try:
             with open("debug_placebet_response.json", "w", encoding="utf-8") as f:
@@ -260,7 +355,49 @@ def place_bet(client: AsianOddsClient, bet_info: Dict[str, Any]) -> Dict[str, An
 
 
 def extract_placement_reference(place_result: Dict[str, Any]) -> str:
-    """Return BetPlacementReference from a PlaceBet response, if present."""
+    """Return BetPlacementReference from a PlaceBet response, if present.
+
+    SHAPE WARNING (new finding, Phase 1). This reads a FLAT
+    ``Result.BetPlacementReference``, but the sibling reader
+    ``is_bet_submitted_ao`` (:288) iterates a LIST at
+    ``Result.PlacementData`` and requires ``PlacedSuccessfully is True`` and
+    ``ReturnCode == 0``. Only one of those can match the real API.
+
+    If the nested shape is the correct one, then this function returns "" for
+    every real placement, so ``_store_placement_reference`` never sets
+    ``_last_placement_reference``, so ``_last_attempt_already_placed`` returns
+    False at its ``if not ref`` guard -- silently disabling the timeout
+    re-place refusal at telegram_bot.py:1583-1590, which is the one place the
+    codebase correctly fails CLOSED. That would be a double-bet path.
+
+    NOT fixed here on purpose. Phase 1 ships no behavioral change, and guessing
+    the response shape without a captured payload risks breaking a function that
+    currently works. Resolution requires one real ``PlaceBet`` response, the same
+    evidence needed for investigation 0.3.1. Until then this function accepts
+    both shapes so neither reader silently loses the reference.
+
+    See dry_run.synthetic_place_result, which populates both keys for the same
+    reason.
+    """
+    if not place_result:
+        return ""
+    ao_result = place_result.get("Result") or {}
+    if not isinstance(ao_result, dict):
+        return ""
+
+    flat = str(ao_result.get("BetPlacementReference") or "").strip()
+    if flat:
+        return flat
+
+    # Nested shape, as read by is_bet_submitted_ao.
+    placements = ao_result.get("PlacementData")
+    records = placements if isinstance(placements, list) else [placements]
+    for record in records:
+        if isinstance(record, dict):
+            ref = str(record.get("BetPlacementReference") or "").strip()
+            if ref:
+                return ref
+    return ""
     if not place_result:
         return ""
     ao_result = place_result.get("Result") or {}
@@ -353,30 +490,16 @@ def get_placement_info(client: AsianOddsClient, bet_info: Dict[str, Any]) -> Dic
     """
     market = (bet_info.get("market_type") or "").lower()
     sport_id = bet_info.get("sportId", 1)
-    
-    # Determine GameType and OddsName
-    if market in ("ml match", "ml set 1"):
-        game_type = "X"
-        if bet_info.get("selection_type") == "draw":
-            odds_name = "DrawOdds"
-        elif bet_info.get("selection_type") == "home":
-            odds_name = "HomeOdds"
-        else:
-            odds_name = "AwayOdds"
-    elif market in ("hdp match", "hdp set 1"):
-        game_type = "H"
-        if bet_info.get("selection_type") == "home":
-            odds_name = "HomeOdds"
-        else:
-            odds_name = "AwayOdds"
-    elif market in ("total points match", "team total points match"):
-        game_type = "O"
-        side = (bet_info.get("side") or bet_info.get("selection_type", "OVER")).upper()
-        odds_name = "OverOdds" if side == "OVER" else "UnderOdds"
-    else:
-        game_type = "H"
-        odds_name = "HomeOdds" if bet_info.get("selection_type") == "home" else "AwayOdds"
-    
+
+    # F36: game type comes from the one shared mapping (also used by the resolver
+    # and build_place_bet_payload).
+    game_type = bet_info.get("gameType") or derive_game_type(bet_info.get("market_type"))
+    if game_type not in ("H", "O", "X"):
+        raise UnresolvedMarketError(
+            f"unrecognised market_type {bet_info.get('market_type')!r}"
+        )
+    odds_name = derive_odds_name(game_type, bet_info)
+
     is_full_time = 1
     if market in ("hdp set 1", "ml set 1"):
         is_full_time = 0

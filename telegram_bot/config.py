@@ -1,9 +1,37 @@
+import copy
 import json
 import os
-from typing import Dict, Any
+import threading
+from typing import Dict, Any, Tuple
+
+from .atomic_io import atomic_write_json, backup_path_for, read_json_or
+from .metrics import record_config_load_failure
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 CONFIG_FILE = os.path.join(_PROJECT_ROOT, "config.json")
+
+# ``save_config`` is an unsynchronized read-modify-write over the whole document
+# and is called by ~30 command handlers, so two concurrent saves could otherwise
+# interleave and drop a key. RLock rather than Lock because ``load_config`` is
+# re-entered from inside ``save_config``'s normalization in some paths.
+_CONFIG_LOCK = threading.RLock()
+# F19 -- the ONE fallback table for AsianOdds sportId (SportsType). Both the tip
+# parser (the placement path) and the /sports|/leagues commands resolve a sport
+# name to an id; before this they used different literals (tennis 3 vs 33, soccer
+# 1 vs 29, basketball 2 vs 4), so a command could list leagues for one sport while
+# tips were placed under another -- and the fallback is used exactly when the live
+# API lookup has already failed. The values are those the placement path already
+# used; tennis=3 is also what the feed mirror polls (config: feed_mirror_sports
+# [1, 3]). Rugby Union is deliberately absent: it has no safe default and must
+# come from GetSports. When GetSports succeeds its SportsType overrides these on
+# both paths.
+SPORT_ID_FALLBACKS: Dict[str, int] = {
+    "tennis": 3,
+    "soccer": 1,
+    "football": 1,
+    "basketball": 2,
+}
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "base_stake": 5,
     "min_stake": 5,
@@ -77,6 +105,19 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Force modes
     "force_outgoing": False,
     "force_incoming": False,
+    # Diagnostic mode: run the whole pipeline (parse, resolve, enrich, dedup,
+    # confidence ladder, odds tolerance, duplicate guard) and log the full
+    # decision, but replace PlaceBet with an inert synthetic result. No money
+    # moves and no state markers are written, so a later real run still places
+    # the tip. This is the decision oracle for the Phase 2 fail-closed fixes.
+    # See telegram_bot/dry_run.py.
+    "placement_dry_run": False,
+    # Fail-closed policy for guard checks (F32/F40, plan section 3.2). When false
+    # (the shipped default, matching pre-3.2 behaviour) a guard that cannot
+    # determine the answer is treated as "not a problem". When true, an
+    # undeterminable guard holds the bet back. Flip only after M15/M16 are
+    # measured. See validation.guard_blocks.
+    "fail_closed_on_unknown_guard": False,
     # Tipster-specific settings
     "tipster_settings": {
         "default": {
@@ -130,25 +171,92 @@ def _normalize_bettype_by_sport(raw: Any) -> Dict[str, str]:
     return normalized
 
 
-def load_config() -> Dict[str, Any]:
-    # Load existing config if present
-    data: Dict[str, Any]
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r") as f:
-            data = json.load(f)
-    else:
-        data = {}
+def _alert_config(message: str) -> None:
+    """Report an untrustworthy config load.
 
-    # Merge defaults without overwriting user-specified values
-    merged: Dict[str, Any] = DEFAULT_CONFIG.copy()
+    ``print`` rather than ``log_message``: this runs during module import and
+    from the synchronous startup path, where the Telegram sink does not exist yet
+    (and ``log_message`` is a coroutine, so calling it here would build a
+    never-awaited coroutine -- the F48 defect). The stdout line is what a
+    supervisor log captures, and M23 carries the count into ``/metrics`` for the
+    channel-side view.
+    """
+    record_config_load_failure()
+    print(f"[config] ALERT: {message}", flush=True)
+
+
+def _load_config_payload() -> Tuple[Dict[str, Any], bool]:
+    """Return ``(payload, trusted)``.
+
+    ``trusted=False`` means ``config.json`` could not be read or parsed and the
+    payload is a substitute. The caller uses that flag to fail closed.
+    """
+    data = read_json_or(CONFIG_FILE, None, on_error=_alert_config)
+    if data is not None:
+        # read_json_or returns a dict for a missing file (no user overrides is a
+        # valid config) and None for anything it cannot trust. That three-way
+        # split is load-bearing: an earlier draft folded None into {}, which made
+        # a corrupt file indistinguishable from a missing one, so the caller's
+        # `data is not None` check was always true and the fail-closed guard
+        # below never fired.
+        return data, True
+
+    # Primary file is unusable. Try the backup before giving up on the operator's
+    # real settings: DEFAULT_CONFIG would silently reset stakes, sport
+    # permissions and force flags, which is a worse outcome than a stale config.
+    backup = str(backup_path_for(CONFIG_FILE))
+    if os.path.exists(backup):
+        recovered = read_json_or(backup, None, on_error=_alert_config)
+        if recovered is not None:
+            print(
+                "[config] RECOVERED: config.json was unreadable; loaded the previous "
+                "known-good copy from config.json.bak. Bets remain suppressed until "
+                "the file is repaired.",
+                flush=True,
+            )
+            return recovered, False
+
+    print(
+        "[config] RECOVERED: no usable config.json or config.json.bak. Running on "
+        "defaults with bets suppressed.",
+        flush=True,
+    )
+    return {}, False
+
+
+def load_config() -> Dict[str, Any]:
+    # Load existing config if present. Never raises into the caller: this runs as
+    # the first statement of the Telegram message handler, so an exception here
+    # would kill every inbound message with no usable error.
+    data, trusted = _load_config_payload()
+
+    # Merge defaults without overwriting user-specified values. deepcopy, not
+    # copy: the shallow version leaves every mutable default (channel_settings,
+    # feed_mirror_sports, tipster_settings) aliased to the module-level object, so
+    # a handler mutating a loaded config in place would corrupt the default for
+    # every later load in the process -- invisibly, because the value still looks
+    # correct.
+    merged: Dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
     merged.update(data)
 
     # Normalize sport toggles and keep soccer/football alias in sync.
     merged["allow_tennis"] = _coerce_bool(merged.get("allow_tennis", DEFAULT_CONFIG["allow_tennis"]), DEFAULT_CONFIG["allow_tennis"])
-    if "allow_soccer" in merged:
-        merged["allow_soccer"] = _coerce_bool(merged.get("allow_soccer"), DEFAULT_CONFIG["allow_soccer"])
+    # Test the RAW data, not the merged dict (F51).
+    #
+    # The original test was ``if "allow_soccer" in merged``, which can never be
+    # false: `merged` starts as a copy of DEFAULT_CONFIG, which sets
+    # "allow_soccer": True. So the legacy branch below was unreachable and
+    # `allow_football` was silently ignored -- an operator with an old config
+    # that disables soccer via the legacy key got soccer betting enabled anyway,
+    # which is wrong bets placed, not merely a stale setting. Checking `data`
+    # restores the documented backwards compatibility.
+    #
+    # `allow_soccer` wins when both are present, because that is the key
+    # save_config writes and the one with current semantics.
+    if "allow_soccer" not in data and "allow_football" in data:
+        merged["allow_soccer"] = _coerce_bool(data.get("allow_football"), DEFAULT_CONFIG["allow_soccer"])
     else:
-        merged["allow_soccer"] = _coerce_bool(merged.get("allow_football", DEFAULT_CONFIG["allow_soccer"]), DEFAULT_CONFIG["allow_soccer"])
+        merged["allow_soccer"] = _coerce_bool(merged.get("allow_soccer"), DEFAULT_CONFIG["allow_soccer"])
     merged["allow_football"] = merged["allow_soccer"]
     merged["allow_basketball"] = _coerce_bool(merged.get("allow_basketball", DEFAULT_CONFIG["allow_basketball"]), DEFAULT_CONFIG["allow_basketball"])
     merged["allow_rugby_union"] = _coerce_bool(merged.get("allow_rugby_union", DEFAULT_CONFIG["allow_rugby_union"]), DEFAULT_CONFIG["allow_rugby_union"])
@@ -203,6 +311,13 @@ def load_config() -> Dict[str, Any]:
         merged["quick_place_retry_delay_seconds"] = DEFAULT_CONFIG["quick_place_retry_delay_seconds"]
     merged["force_outgoing"] = bool(merged.get("force_outgoing", DEFAULT_CONFIG["force_outgoing"]))
     merged["force_incoming"] = bool(merged.get("force_incoming", DEFAULT_CONFIG["force_incoming"]))
+    merged["fail_closed_on_unknown_guard"] = _coerce_bool(
+        merged.get(
+            "fail_closed_on_unknown_guard",
+            DEFAULT_CONFIG["fail_closed_on_unknown_guard"],
+        ),
+        DEFAULT_CONFIG["fail_closed_on_unknown_guard"],
+    )
     try:
         merged["session_timeout_seconds"] = float(max(
             0.0, merged.get("session_timeout_seconds", DEFAULT_CONFIG["session_timeout_seconds"])
@@ -217,6 +332,25 @@ def load_config() -> Dict[str, Any]:
     if gmo < 0:
         gmo = 0.0
     merged["global_min_odds"] = gmo
+
+    # Fail closed when the file could not be trusted (F43).
+    #
+    # The obvious fallback -- DEFAULT_CONFIG -- is itself a money risk, which is
+    # why this branch exists rather than just letting the merge above stand. On a
+    # corrupt config the merge has silently reverted every operator setting:
+    # `min_stake` back to 5 from whatever deliberate floor was configured,
+    # `allow_live` back on, and worst of all `placement_dry_run` back to False.
+    # That last one is the dangerous direction: dry-run is the safety mode the
+    # whole rollout depends on, so a torn file would not merely lose settings, it
+    # would switch the bot from "places nothing" to "places real money" without
+    # anyone asking. Defaults must never be able to grant permission to bet.
+    #
+    # Forcing dry-run keeps the process alive and diagnosable (/showconfig,
+    # /metrics, the ALERT line) while making it structurally unable to move
+    # money until a human explicitly turns it off -- which is itself a deliberate
+    # act, and is the whole point.
+    if not trusted:
+        merged["placement_dry_run"] = True
 
     return merged
 
@@ -247,13 +381,27 @@ def save_config(cfg: Dict[str, Any]) -> None:
             cfg["allow_prematch"] = cfg["allow_pregame"]
         del cfg["allow_pregame"]
 
-    try:
-        gmo = float(cfg.get("global_min_odds", DEFAULT_CONFIG["global_min_odds"]))
-    except Exception:
-        gmo = float(DEFAULT_CONFIG["global_min_odds"])
-    if gmo < 0:
-        gmo = 0.0
-    cfg["global_min_odds"] = gmo
+    # Serialize the whole read-modify-write. The normalization above reads
+    # DEFAULT_CONFIG and mutates ``cfg``, and ~30 command handlers each do
+    # load->mutate->save, so two concurrent handlers could otherwise interleave
+    # and lose one another's keys. The lock is held across normalization and the
+    # write, not just the write, because normalization reads shared defaults.
+    with _CONFIG_LOCK:
+        try:
+            gmo = float(cfg.get("global_min_odds", DEFAULT_CONFIG["global_min_odds"]))
+        except Exception:
+            gmo = float(DEFAULT_CONFIG["global_min_odds"])
+        if gmo < 0:
+            gmo = 0.0
+        cfg["global_min_odds"] = gmo
 
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(cfg, f, indent=4)
+        # Atomic (F43). The previous `open(CONFIG_FILE, "w")` truncated the file
+        # to zero bytes before a single character was written, so any interruption
+        # -- power cut, OOM kill, Ctrl-C inside a handler, supervisor restart --
+        # left a partial file that made the next load_config() raise. That raise
+        # happened as the first statement of the message handler, so every
+        # inbound message died and the bot went permanently silent with its stakes
+        # and force flags destroyed. os.replace makes the swap atomic, and
+        # backup=True refreshes config.json.bak so the previous known-good config
+        # is always one rename away.
+        atomic_write_json(CONFIG_FILE, cfg, backup=True)

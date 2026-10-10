@@ -5,10 +5,12 @@ import json
 import socket
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 import re
 import requests
 from requests.adapters import HTTPAdapter
+
+from .metrics import endpoint_of, record_request
 from urllib3.util.retry import Retry
 
 # Prefer IPv4 — avoids intermittent getaddrinfo failures on Windows with broken IPv6 DNS.
@@ -51,6 +53,80 @@ def _build_http_session() -> requests.Session:
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
+
+
+def _response_size(resp: requests.Response) -> int:
+    """Response body size in bytes, for M2.
+
+    Prefers the ``Content-Length`` header and falls back to the materialised
+    content. Deliberately never raises and never forces a body read: ``raw`` is
+    not always populated (a streamed or error response can have ``raw is None``),
+    and touching ``resp.content`` on a response the caller has not consumed would
+    change behaviour for a metric.
+
+    When neither is available the value is 0, which means "unknown" -- and unknown
+    is preferable to a wrong number when the number is being used to attribute
+    bandwidth.
+    """
+    try:
+        header = resp.headers.get("Content-Length")
+        if header is not None:
+            return int(header)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    try:
+        raw = getattr(resp, "raw", None)
+        length = getattr(raw, "tell", None)
+        if callable(length):
+            return max(0, int(length()))
+    except (AttributeError, TypeError, ValueError, OSError):
+        pass
+    return 0
+
+
+def _estimate_body_bytes(kwargs: Dict[str, Any]) -> int:
+    """Approximate request bytes sent, for M2's outbound half.
+
+    Counts all three shapes this API uses, not just ``json=``:
+
+    * ``json=`` -- the POST bodies (PlaceBet, GetPlacementInfo, ...).
+    * ``data=`` -- form payloads, if any endpoint ever uses one.
+    * ``params=`` -- **query strings on the GET endpoints.** These are real bytes
+      on the wire and are the entire request payload for endpoints like
+      ``GetMatches?sport=1``. Counting only ``json=`` would report zero outbound
+      bytes for every GET, which reads as "these calls are free" -- exactly the
+      wrong conclusion when sizing F30.
+
+    The figure excludes the request line, headers and auth tokens, so it is a
+    lower bound on true wire bytes. That is stated here rather than dressed up:
+    the point is attribution between endpoints, not byte-exact accounting.
+    """
+    total = 0
+
+    body = kwargs.get("json")
+    if body is not None:
+        try:
+            total += len(json.dumps(body, default=str).encode("utf-8"))
+        except (TypeError, ValueError):
+            pass
+
+    params = kwargs.get("params")
+    if isinstance(params, dict):
+        for key, value in params.items():
+            try:
+                total += len(f"{key}={value}".encode("utf-8")) + 1  # +1 for '&'
+            except (TypeError, ValueError):
+                continue
+    elif isinstance(params, str):
+        total += len(params.encode("utf-8"))
+
+    data = kwargs.get("data")
+    if isinstance(data, (bytes, bytearray)):
+        total += len(data)
+    elif isinstance(data, str):
+        total += len(data.encode("utf-8"))
+
+    return total
 
 
 def _wrap_network_error(exc: requests.exceptions.RequestException) -> Exception:
@@ -128,6 +204,7 @@ class AsianOddsClient:
         username: str,
         password: str,
         session: Optional[requests.Session] = None,
+        one_shot_session: Optional[requests.Session] = None,
         odds_format: str = "00",  # 00=European/Decimal, MY=Malaysian, HK=Hong Kong
         default_bookies: str = "ALL",
         login_url: Optional[str] = None,
@@ -140,7 +217,9 @@ class AsianOddsClient:
         # One-shot POST used for the slow GetPlacementInfo call: the retrying
         # adapter on self.session would retry 502/read-timeouts up to 5x and turn
         # a single ~60s upstream failure into a multi-minute hang.
-        self._one_shot_session = requests.Session()
+        # Injectable so tests can fake this path too -- it was a second,
+        # uninjectable socket until the test seam landed.
+        self._one_shot_session = one_shot_session if one_shot_session is not None else requests.Session()
         self.login_url = (login_url or self.LOGIN_URL).strip()
         self.odds_format = odds_format
         self.default_bookies = default_bookies
@@ -207,16 +286,40 @@ class AsianOddsClient:
         On 401/403 (server de-authorized us: IP change, session dropped) a fresh
         login is attempted once and the request is retried. Guarded so the auth
         calls themselves never recurse.
+
+        Instrumentation (plan §1.3) wraps the single ``session.request`` call:
+        this is the only choke point for every API call on the shared session, so
+        counting here gives M1/M2/M9 per endpoint without touching any of the
+        ~25 endpoint methods. Each attempt is recorded separately, including the
+        401 retry -- a retry is a real request the bookmaker served.
         """
         headers = dict(kwargs.get("headers") or {})
         kwargs["headers"] = headers
         had_token = bool(headers.get("AOToken"))
         auth_retried = False
+        endpoint = endpoint_of(url)
         while True:
+            started = time.perf_counter()
             try:
                 resp = self.session.request(method, url, **kwargs)
             except requests.exceptions.RequestException as exc:
+                record_request(
+                    endpoint,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                    bytes_out=_estimate_body_bytes(kwargs),
+                    ok=False,
+                )
                 raise _wrap_network_error(exc) from exc
+            record_request(
+                endpoint,
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                bytes_in=_response_size(resp),
+                # Note: _request has already folded any ``params=`` into the URL
+                # inside ``requests``, so this measures the body/params it was
+                # handed -- a lower bound on wire bytes, not the total.
+                bytes_out=_estimate_body_bytes(kwargs),
+                ok=resp.status_code < 400,
+            )
             if (
                 had_token
                 and not auth_retried
@@ -668,7 +771,9 @@ class AsianOddsClient:
         }
 
         auth_retried = False
+        endpoint = endpoint_of(url)
         while True:
+            started = time.perf_counter()
             try:
                 resp = self._one_shot_session.post(
                     url,
@@ -677,7 +782,25 @@ class AsianOddsClient:
                     timeout=(15, max(70, timeout + 45)),
                 )
             except requests.exceptions.RequestException as exc:
+                # Instrumented separately from _request: this path bypasses the
+                # shared session by design (bounded timeout, no Retry adapter),
+                # so without an explicit hook here GetPlacementInfo would be
+                # invisible in /metrics -- and it is one of the most expensive
+                # calls in the pipeline.
+                record_request(
+                    endpoint,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                    bytes_out=_estimate_body_bytes({"json": body}),
+                    ok=False,
+                )
                 raise _wrap_network_error(exc) from exc
+            record_request(
+                endpoint,
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                bytes_in=_response_size(resp),
+                bytes_out=_estimate_body_bytes({"json": body}),
+                ok=resp.status_code < 500,
+            )
 
             if resp.status_code in (401, 403) and not auth_retried:
                 auth_retried = True
@@ -896,11 +1019,26 @@ class AsianOddsClient:
         self._update_activity()
         return data
 
-    def get_bet_by_reference_optional(self, reference: str) -> Optional[Dict[str, Any]]:
-        """
-        Look up a bet by placement reference without raising when it is not found yet.
+    def get_bet_by_reference_result(
+        self, reference: str
+    ) -> Tuple[int, Optional[Dict[str, Any]]]:
+        """Look up a bet by reference, returning ``(Code, bet-or-None)``.
 
-        Returns the bet dict when Code is 0, otherwise None (e.g. Code -200 while in transit).
+        The raw ``Code`` is returned rather than collapsed to a bool because the
+        callers must be able to tell the cases apart (F32, plan section 3.2):
+
+          * ``Code == 0`` with a dict   -> the bet exists.
+          * ``Code == 0`` with ``None`` -> the API answered and the bet is not
+            there (the reference is unknown/expired).
+          * ``Code == -200`` -> the bet is still in transit. That is *not* "not
+            placed"; it is exactly the ambiguous case F40 exists for, so it must
+            map to UNKNOWN rather than CLEAR.
+          * any other ``Code`` (401 auth, 429 rate limit, 5xx, ...) -> the lookup
+            failed; also UNKNOWN.
+
+        HTTP-level failures still raise (``raise_for_status``); callers treat a
+        raise as UNKNOWN too. A malformed body yields ``(-1, None)`` -- UNKNOWN,
+        never a silent "not found".
         """
         self.ensure_authenticated()
 
@@ -918,22 +1056,31 @@ class AsianOddsClient:
         try:
             data = resp.json()
         except requests.exceptions.JSONDecodeError:
-            return None
+            return (-1, None)
 
         code = data.get("Code", 0)
         if code != 0:
-            return None
+            return (int(code) if isinstance(code, int) else -1, None)
 
         self._update_activity()
         if isinstance(data.get("Data"), dict):
-            return data["Data"]
+            return (0, data["Data"])
         if isinstance(data.get("Data"), list) and data["Data"]:
             first = data["Data"][0]
-            return first if isinstance(first, dict) else None
+            return (0, first if isinstance(first, dict) else None)
         result = data.get("Result")
         if isinstance(result, dict):
-            return result
-        return None
+            return (0, result)
+        return (0, None)
+
+    def get_bet_by_reference_optional(self, reference: str) -> Optional[Dict[str, Any]]:
+        """Backwards-compatible wrapper: the bet dict only when ``Code == 0``.
+
+        Prefer :meth:`get_bet_by_reference_result` anywhere the caller needs to
+        distinguish "not found" from "lookup failed" (F32).
+        """
+        code, bet = self.get_bet_by_reference_result(reference)
+        return bet if code == 0 else None
 
     def find_bet_by_placement_reference(self, reference: str) -> Optional[Dict[str, Any]]:
         """Search running and non-running bet lists for a BetPlacementReference."""

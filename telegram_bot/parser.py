@@ -5,7 +5,8 @@ import uuid
 import unicodedata
 import difflib
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+from .config import SPORT_ID_FALLBACKS
 
 _RUNTIME_API_SPORT_IDS: Dict[str, int] = {}
 
@@ -29,6 +30,151 @@ def set_runtime_api_sport_ids(sport_ids: Dict[str, int]) -> None:
     except Exception:
         _RUNTIME_API_SPORT_IDS = {}
 
+
+def _api_sport_id(sport: str, api_ids_norm: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """Resolve a parsed sport name to its AsianOdds sportId (SportsType).
+
+    F19: the single sportId resolver for the parser. ``telegram_bot._get_sport_id``
+    resolves the same names for the /sports and /leagues commands, and both consult
+    ``config.SPORT_ID_FALLBACKS`` when the live GetSports list does not contain the
+    sport -- so a tip and the command that inspects it can never use different ids.
+
+    ``api_ids_norm`` is the config+runtime name->id map (lower-cased keys). The
+    runtime map set by :func:`set_runtime_api_sport_ids` is merged in as a fallback;
+    callers that already merged it may pass it (idempotent).
+    """
+    ids: Dict[str, Any] = dict(api_ids_norm or {})
+    for key, value in _RUNTIME_API_SPORT_IDS.items():
+        ids.setdefault(key, value)
+
+    def _lookup(*aliases: str) -> Optional[int]:
+        for alias in aliases:
+            raw = ids.get(alias)
+            try:
+                if raw is None:
+                    continue
+                sid = int(raw)
+                if sid > 0:
+                    return sid
+            except Exception:
+                continue
+        return None
+
+    if sport == "Tennis":
+        return _lookup("tennis") or SPORT_ID_FALLBACKS.get("tennis")
+    if sport == "Soccer":
+        return _lookup("soccer", "football") or SPORT_ID_FALLBACKS.get("soccer")
+    if sport == "Basketball":
+        return _lookup("basketball") or SPORT_ID_FALLBACKS.get("basketball")
+    if sport == "Rugby Union":
+        return _lookup("rugby union", "rugby_union", "rugbyunion", "rugby")
+    return 0
+
+# Minimum similarity for a non-exact name to be trusted as the same entity.
+# (T18/T19 of the corpus: 0.769 is the closest failure below the cut,
+#  0.800 the closest clean match above it, so the corpus brackets it within 0.03.)
+# Only retune this alongside a corpus row that pins the new boundary -- see
+# tests/test_corpus_regression.py::test_the_threshold_is_bracketed_by_the_corpus,
+# which exists because the corpus is otherwise blind to this value.
+NAME_MATCH_THRESHOLD = 0.78
+
+
+def _normalize_name_for_compare(text: str) -> str:
+    """
+    Normalize player/team names for resilient comparisons:
+    - lowercase
+    - remove diacritics (Marozsán -> marozsan)
+    - drop punctuation/extra whitespace
+    """
+    if not text:
+        return ""
+    s = unicodedata.normalize("NFKD", text)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.lower()
+    # Keep letters/numbers/spaces only
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _best_name_match(
+    selection_name: str, home_name: str, away_name: str
+) -> Tuple[Optional[str], float]:
+    """
+    Return ``(side, score)`` -- the matched side, and the better of the two scores.
+
+    ``side`` is ``"home"`` / ``"away"`` when the selection is a close-enough match to
+    either participant. ``None`` means **I do not know which side this is**, and a
+    caller must not substitute a default for it: a guess here becomes a real bet on
+    the wrong team. See F16.
+
+    The score is returned *even when ``side`` is ``None``*, because the skip reason is
+    the only diagnostic an operator ever gets for a tip that did not place, and
+    "couldn't match the name" without a number cannot be acted on. A near miss means
+    the threshold wants retuning; a very low score means the tip names a team that is
+    not in this fixture at all. Those are different problems with different remedies
+    and they are indistinguishable without the score.
+
+    ``None`` is returned for an empty selection, when neither participant has a name
+    to compare against, and when the selection matches **both** participants -- the
+    last of these is not a tie to be broken by the threshold but a tip that cannot
+    name the side it is asking for.
+    """
+    sel = _normalize_name_for_compare(selection_name)
+    h = _normalize_name_for_compare(home_name)
+    a = _normalize_name_for_compare(away_name)
+    if not sel or (not h and not a):
+        return None, 0.0
+
+    # Exact (normalized) match wins -- unless BOTH participants are identical after
+    # normalisation, in which case there is no side to pick and saying so is the
+    # only honest answer.
+    if sel == h and sel == a:
+        return None, 1.0
+    if sel == h:
+        return "home", 1.0
+    if sel == a:
+        return "away", 1.0
+
+    # Fuzzy fallback
+    h_score = difflib.SequenceMatcher(None, sel, h).ratio() if h else 0.0
+    a_score = difflib.SequenceMatcher(None, sel, a).ratio() if a else 0.0
+    best = max(h_score, a_score)
+    if best < NAME_MATCH_THRESHOLD:
+        return None, best
+    return ("home" if h_score >= a_score else "away"), best
+
+
+def _record_skip(
+    skip_detail: Optional[Dict[str, Any]],
+    *,
+    skip_reason: str,
+    reason: str,
+    site: str,
+    **extra: Any,
+) -> None:
+    """Write why a tip was refused into the caller's optional out-parameter.
+
+    Split out from the call sites deliberately. The F16 defect exists on exactly two
+    branches -- the ML/HDP-and-French path and the team-totals path -- and a finding
+    whose whole lesson is "there were three sites and nobody counted them" should not
+    have its *remedy* duplicated across both of its own sites. If those two blocks are
+    copied rather than factored they will drift the same way: one will gain a field the
+    other lacks, and nothing will fail. `verify_corpus_quality.py` catches a
+    behaviourally-motivated change to either branch; nothing catches an
+    accidentally-different one.
+
+    A caller passing ``None`` (every existing caller, and every caller that only wants
+    a yes/no answer) gets the refusal without any bookkeeping.
+    """
+    if skip_detail is None:
+        return
+    skip_detail.update(
+        skip_reason=skip_reason,
+        reason=reason,
+        site=site,
+        **extra,
+    )
 
 def _extract_match_date(message_text: str) -> Optional[str]:
     """Return an ISO date (YYYY-MM-DD) for the match date mentioned in the tip, if any."""
@@ -110,7 +256,41 @@ def _extract_match_date(message_text: str) -> Optional[str]:
     return None
 
 
-def parse_bet_message(message_text: str, config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def parse_bet_message(
+    message_text: str,
+    config: Dict[str, Any],
+    *,
+    skip_detail: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Parse a tip. Return a bet dict, or ``None`` when no bet should be placed.
+
+    ``None`` is the contract for "this tip cannot be placed", and it has ~30 exits:
+    an unrecognised sport, a tip below the configured minimum, a format the parser
+    does not implement, odds below the floor, and now -- as of F16 -- a selection
+    that matches neither participant. Callers already treat ``None`` as "do not
+    bet", so all of them are correct without modification.
+
+    ``skip_detail`` is an **optional out-parameter**, filled in when a tip is refused
+    for a reason an operator would want to see. It is an out-parameter rather than an
+    exception for a specific reason: both production callers do
+    ``if not bet_info: continue`` with no ``try``, ``telegram_bot.py:823``'s call is
+    inside ``_process_bet_text`` which the live update handler ``:3662`` does NOT
+    wrap, and ``catch_up_if_needed`` at ``:3749`` wraps its own call in an
+    ``except Exception`` that swallows. Raising a dedicated exception would therefore
+    mean the same skipped tip produced an unhandled exception on the live path and a
+    silent no-op on the catch-up path -- two behaviours for one cause, which is worse
+    than the status quo.
+
+    Passing it is optional so that the ~10 existing call sites (2 production, 8 test)
+    and any future caller that only wants a yes/no answer keep working untouched.
+
+    It is currently populated for **selection refusals only** (F16). The other ~30
+    ``return None`` exits are "this is not a bet" -- an unrecognised sport, a message
+    with no odds in it -- where the parser is refusing to recognise a tip at all
+    rather than refusing to place a recognisable one. Those are not yet threaded
+    through here, and adding them later is mechanical: the helper does the writing,
+    so each exit needs one call.
+    """
     lines = [line.strip() for line in message_text.splitlines() if line.strip()]
 
     # ---- Detect Tipster ----
@@ -208,48 +388,6 @@ def parse_bet_message(message_text: str, config: Dict[str, Any]) -> Optional[Dic
             return "Sets"
 
         return None
-
-    def _normalize_name_for_compare(text: str) -> str:
-        """
-        Normalize player/team names for resilient comparisons:
-        - lowercase
-        - remove diacritics (Marozsán -> marozsan)
-        - drop punctuation/extra whitespace
-        """
-        if not text:
-            return ""
-        s = unicodedata.normalize("NFKD", text)
-        s = "".join(ch for ch in s if not unicodedata.combining(ch))
-        s = s.lower()
-        # Keep letters/numbers/spaces only
-        s = re.sub(r"[^a-z0-9\s]", " ", s)
-        s = re.sub(r"\s+", " ", s).strip()
-        return s
-
-    def _best_name_match(selection_name: str, home_name: str, away_name: str) -> Optional[str]:
-        """
-        Returns "home" / "away" when selection is a close-enough match to either side.
-        Useful when tipsters misspell names slightly (e.g., Marozsan vs Maroszan).
-        """
-        sel = _normalize_name_for_compare(selection_name)
-        h = _normalize_name_for_compare(home_name)
-        a = _normalize_name_for_compare(away_name)
-        if not sel or (not h and not a):
-            return None
-
-        # Exact (normalized) match wins
-        if sel == h:
-            return "home"
-        if sel == a:
-            return "away"
-
-        # Fuzzy fallback
-        h_score = difflib.SequenceMatcher(None, sel, h).ratio() if h else 0.0
-        a_score = difflib.SequenceMatcher(None, sel, a).ratio() if a else 0.0
-        best = max(h_score, a_score)
-        if best < 0.78:
-            return None
-        return "home" if h_score >= a_score else "away"
 
     def _parse_tennis_spread_format(lines_list: list[str]) -> Optional[Dict[str, str]]:
         """
@@ -1175,8 +1313,26 @@ def parse_bet_message(message_text: str, config: Dict[str, Any]) -> Optional[Dic
             elif sel_norm == away_norm:
                 selection_type_val = "away"
             else:
-                fuzzy = _best_name_match(selection_clean, home, away)
-                selection_type_val = fuzzy or "home"
+                fuzzy, fuzzy_score = _best_name_match(selection_clean, home, away)
+                if fuzzy is None:
+                    _record_skip(
+                        skip_detail,
+                        skip_reason="SELECTION_UNMATCHED",
+                        site="ml_or_french",
+                        reason=(
+                            f"Selection '{selection_clean}' matches neither '{home}' "
+                            f"nor '{away}' (best fuzzy score {fuzzy_score:.3f}, "
+                            f"threshold {NAME_MATCH_THRESHOLD:.3f}). Refusing to "
+                            f"default to a side: guessing here is defect F16."
+                        ),
+                        selection=selection_clean,
+                        home=home,
+                        away=away,
+                        best_score=round(fuzzy_score, 4),
+                        threshold=NAME_MATCH_THRESHOLD,
+                    )
+                    return None
+                selection_type_val = fuzzy
     elif team_totals:
         # For team totals, determine if the team is home or away
         home_norm = re.sub(r"\(.*?\)", "", home).strip().lower()
@@ -1187,42 +1343,36 @@ def parse_bet_message(message_text: str, config: Dict[str, Any]) -> Optional[Dic
         elif sel_norm == away_norm:
             selection_type_val = "away"
         else:
-            fuzzy = _best_name_match(selection_clean, home, away)
-            selection_type_val = fuzzy or "home"
+            fuzzy, fuzzy_score = _best_name_match(selection_clean, home, away)
+            if fuzzy is None:
+                _record_skip(
+                    skip_detail,
+                    skip_reason="SELECTION_UNMATCHED",
+                    site="team_totals",
+                    reason=(
+                        f"Selection '{selection_clean}' matches neither '{home}' "
+                        f"nor '{away}' (best fuzzy score {fuzzy_score:.3f}, "
+                        f"threshold {NAME_MATCH_THRESHOLD:.3f}). Team-totals branch. "
+                        f"Refusing to default to a side: guessing here is defect F16."
+                    ),
+                    selection=selection_clean,
+                    home=home,
+                    away=away,
+                    best_score=round(fuzzy_score, 4),
+                    threshold=NAME_MATCH_THRESHOLD,
+                )
+                return None
+            selection_type_val = fuzzy
     else:
         selection_type_val = selection_clean.upper()
 
-    # Map sport to AsianOdds sportId (SportsType).
-    # Prefer API-resolved ids from config["api_sport_ids"] when provided by runtime.
-    # Fallbacks are used for known sports.
+    # Map sport to AsianOdds sportId (SportsType) -- F19: one resolver shared with
+    # telegram_bot._get_sport_id, one fallback table (config.SPORT_ID_FALLBACKS).
     api_sport_ids_cfg = config.get("api_sport_ids") if isinstance(config.get("api_sport_ids"), dict) else {}
     api_ids_norm = {str(k).strip().lower(): v for k, v in api_sport_ids_cfg.items()}
     # Runtime map has precedence over static config map.
     api_ids_norm.update(_RUNTIME_API_SPORT_IDS)
-
-    def _api_sport_id(*aliases: str) -> Optional[int]:
-        for alias in aliases:
-            raw = api_ids_norm.get(alias)
-            try:
-                if raw is None:
-                    continue
-                sid = int(raw)
-                if sid > 0:
-                    return sid
-            except Exception:
-                continue
-        return None
-
-    if sport == "Tennis":
-        sport_id = _api_sport_id("tennis") or 3
-    elif sport == "Soccer":
-        sport_id = _api_sport_id("soccer", "football") or 1
-    elif sport == "Basketball":
-        sport_id = _api_sport_id("basketball") or 2
-    elif sport == "Rugby Union":
-        sport_id = _api_sport_id("rugby union", "rugby_union", "rugbyunion", "rugby")
-    else:
-        sport_id = 0
+    sport_id = _api_sport_id(sport, api_ids_norm)
 
     if sport == "Rugby Union" and not sport_id:
         print("Ignored bet - Rugby Union sportId not available in API sports list")

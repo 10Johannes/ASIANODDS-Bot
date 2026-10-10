@@ -19,6 +19,12 @@ venv/
 # Runtime state
 state.json
 state.json.tmp
+state.json.bak
+config.json.bak
+
+# Baseline metrics: regenerate with `python tests/baseline_metrics.py`.
+# Committing it would immediately drift from the code it measured.
+tests/baseline_metrics.json
 
 # API testing artifacts
 .postman/

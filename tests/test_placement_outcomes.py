@@ -1,0 +1,470 @@
+"""§3.4 F34/F35 — false failure messages and silent bet loss.
+
+The plan's change list:
+
+1. Give each terminal path of the retry ladder a distinct
+   ``PlacementOutcomeReason``;
+2. Each maps to its own message — **only ``UNKNOWN_TIMEOUT`` may say "sent to
+   the bookmaker"**;
+3. ``SKIPPED_*`` outcomes must NOT call ``_mark_bet_processed``; they record a
+   ``bet_skip`` marker instead so catch-up can replay them;
+4. ``FAILED_TRANSIENT`` stays retryable;
+5. The outcome is persisted in ``state.json`` so a failed bet is distinguishable
+   from a placed one after the fact.
+
+The test table in plan section 3.4 is reproduced below. The two bolded rows
+(tolerance fail → "odds below tolerance"; refresh fail → "could not refresh
+line") are the F34 regression tests: before the fix, both fell into the shared
+tail that claims "Bet was sent to the bookmaker but was not accepted in time"
+AND wrote a ``bet_done`` marker (F35), permanently losing the tip.
+
+Run:  python -m pytest tests/test_placement_outcomes.py
+"""
+import asyncio
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import telegram_bot.state as state_mod  # noqa: E402
+import telegram_bot.telegram_bot as tb  # noqa: E402
+from telegram_bot.config import DEFAULT_CONFIG  # noqa: E402
+from telegram_bot.telegram_bot import PlacementOutcomeReason  # noqa: E402
+from telegram_bot.validation import GuardResult  # noqa: E402
+
+CHAT = "@outcome-channel"
+MSG_ID = 5150
+
+SUBMITTED_SHAPE = {
+    "Code": 0,
+    "Result": {
+        "PlacementData": [
+            {
+                "PlacedSuccessfully": True,
+                "ReturnCode": 0,
+                "BetPlacementReference": "X",
+            }
+        ]
+    },
+}
+
+
+@pytest.fixture(autouse=True)
+def isolated_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(state_mod, "STATE_FILE", str(tmp_path / "state.json"))
+    state_mod.suppress_state_writes(False)
+    yield
+    state_mod.suppress_state_writes(False)
+
+
+class _ManualPatch:
+    """monkeypatch-compatible shim so measure_m18() works outside pytest too."""
+
+    def __init__(self) -> None:
+        self._stack: List[tuple] = []
+
+    def setattr(self, target: Any, name: str, value: Any) -> None:
+        self._stack.append((target, name, getattr(target, name)))
+        setattr(target, name, value)
+
+    def restore(self) -> None:
+        for target, name, orig in reversed(self._stack):
+            setattr(target, name, orig)
+        self._stack.clear()
+
+
+def _cfg(**overrides) -> Dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    cfg.update(overrides)
+    return cfg
+
+
+def _resolved(**overrides) -> Dict[str, Any]:
+    r = {
+        "uuid": "uuid-outcome",
+        "gameId": 999,
+        "eventId": 999,
+        "gameType": "H",
+        "marketTypeId": 1,
+        "sportId": 1,
+        "odds_name": "HomeOdds",
+        "bookie_odds": "ISN:-0.84",
+        "stake": 5.0,
+        "ao_home": "Arsenal",
+        "ao_away": "Chelsea",
+        "selection": "Arsenal",
+        "selection_type": "home",
+        "market_type": "handicap",
+        "odds": 1.91,
+        "api_odds": 1.91,
+        "title": "Test League",
+        "sport": "Soccer",
+        "bet_signature": "sig-outcome-1",
+    }
+    r.update(overrides)
+    return r
+
+
+class LadderRun:
+    """Drive ``_submit_and_confirm_placement`` with stubbed leaves.
+
+    ``refresh_results`` controls ``_refresh_line_before_retry`` per call;
+    ``place_effects`` is a list of per-call results for ``place_bet``
+    (``None`` = a normal submitted payload, an ``Exception`` = raise,
+    ``"not_submitted"`` = a payload ``is_bet_submitted_ao`` rejects);
+    ``poll_results`` is a list of ``(outcome, bet_row)`` pairs;
+    ``guard_result`` is the value (or callable) for ``_last_attempt_already_placed``.
+    """
+
+    def __init__(
+        self,
+        patch,
+        *,
+        payload: str = "PIN:1.91",
+        payload_raises: bool = False,
+        refresh_results: Optional[List[bool]] = None,
+        place_effects: Optional[List[Any]] = None,
+        poll_results: Optional[List[tuple]] = None,
+        guard_result: Any = GuardResult.CLEAR,
+    ) -> None:
+        self.sink: List[str] = []
+        self.place_calls: List[Dict[str, Any]] = []
+        self._refresh_iter = iter(list(refresh_results if refresh_results is not None else [True]))
+        self._place_iter = iter(list(place_effects if place_effects is not None else [None]))
+        self._poll_iter = iter(
+            list(poll_results if poll_results is not None else [("accepted", {"Status": "Accepted"})])
+        )
+
+        async def fake_log(message: str) -> None:
+            self.sink.append(str(message))
+
+        async def fake_refresh(client_api, bet_info, cfg) -> bool:
+            try:
+                return next(self._refresh_iter)
+            except StopIteration:
+                return True
+
+        patch.setattr(tb, "log_message", fake_log)
+        patch.setattr(tb, "_refresh_line_before_retry", fake_refresh)
+        patch.setattr(tb, "_renew_unique_request_id", lambda bet_info: None)
+        patch.setattr(tb, "_store_placement_reference", lambda resolved, result: None)
+
+        def fake_place(client, bet_info):
+            self.place_calls.append(dict(bet_info))
+            try:
+                effect = next(self._place_iter)
+            except StopIteration:
+                effect = None
+            if isinstance(effect, Exception):
+                raise effect
+            if effect == "not_submitted":
+                return {
+                    "Code": 0,
+                    "Result": {
+                        "PlacementData": [
+                            {"PlacedSuccessfully": False, "ReturnCode": 5}
+                        ]
+                    },
+                }
+            return dict(SUBMITTED_SHAPE)
+
+        patch.setattr(tb, "place_bet", fake_place)
+
+        async def fake_poll(client_api, result, cfg):
+            try:
+                return next(self._poll_iter)
+            except StopIteration:
+                return ("timeout", None)
+
+        patch.setattr(tb, "_poll_placement_acceptance", fake_poll)
+
+        if payload_raises:
+            def raising(resolved):
+                raise RuntimeError("boom")
+
+            patch.setattr(tb, "build_place_bet_payload", raising)
+        else:
+            patch.setattr(
+                tb,
+                "build_place_bet_payload",
+                lambda resolved: {"bookie_odds": payload, "odds_name": "HomeOdds"},
+            )
+
+        patch.setattr(
+            tb,
+            "_last_attempt_already_placed",
+            guard_result if callable(guard_result) else (lambda c, r: guard_result),
+        )
+
+        self.client = object()
+
+    def run(self, resolved: Optional[Dict[str, Any]] = None, cfg: Optional[Dict[str, Any]] = None) -> bool:
+        return asyncio.run(
+            tb._submit_and_confirm_placement(
+                self.client,
+                resolved if resolved is not None else _resolved(),
+                cfg if cfg is not None else _cfg(),
+                CHAT,
+                MSG_ID,
+            )
+        )
+
+
+class _BalanceClient:
+    def __init__(self, credit: float) -> None:
+        self.credit = credit
+
+    def get_account_summary(self) -> Dict[str, Any]:
+        return {
+            "Result": {"Credit": self.credit, "Outstanding": 0.0, "Currency": "EUR"}
+        }
+
+
+class ImmediateRun:
+    """Drive ``_place_bet_immediately`` with stubbed leaves (balance path)."""
+
+    def __init__(self, patch, *, credit: float = 1000.0) -> None:
+        self.sink: List[str] = []
+        self.place_calls: List[Dict[str, Any]] = []
+        self.client = _BalanceClient(credit)
+
+        async def fake_log(message: str) -> None:
+            self.sink.append(str(message))
+
+        patch.setattr(tb, "log_message", fake_log)
+        patch.setattr(
+            tb, "is_duplicate_running_bet", lambda client, resolved: GuardResult.CLEAR
+        )
+        patch.setattr(
+            tb, "_last_attempt_already_placed", lambda client, r: GuardResult.CLEAR
+        )
+        patch.setattr(tb, "_bet_already_placed", lambda client, resolved: GuardResult.CLEAR)
+        patch.setattr(tb, "verify_resolved_players", lambda resolved: None)
+        patch.setattr(tb, "_store_placement_reference", lambda resolved, result: None)
+
+        def fake_place(client, bet_info):
+            self.place_calls.append(dict(bet_info))
+            return dict(SUBMITTED_SHAPE)
+
+        patch.setattr(tb, "place_bet", fake_place)
+
+        async def fake_confirm(client_api, result, resolved, cfg, chat, message_id) -> bool:
+            return True
+
+        patch.setattr(tb, "_confirm_and_finalize_placement", fake_confirm)
+
+    def run(self, resolved: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+        return asyncio.run(
+            tb._place_bet_immediately(self.client, resolved, cfg, CHAT, MSG_ID)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Plan section 3.4 test table
+# ---------------------------------------------------------------------------
+
+
+class TestLadderOutcomes:
+    def test_accepted_on_level_1_is_done(self, monkeypatch):
+        run = LadderRun(monkeypatch)
+        assert run.run() is True
+        assert len(run.place_calls) == 1
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is True
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "placed"
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is None
+
+    def test_rejected_on_all_levels_reports_and_marks_done(self, monkeypatch):
+        run = LadderRun(
+            monkeypatch,
+            refresh_results=[True, True],
+            place_effects=[None, None, None],
+            poll_results=[
+                ("rejected", {"Bookie": "ISN", "Status": "Rejected"})
+            ] * 3,
+        )
+        assert run.run() is False
+        text = "\n".join(run.sink)
+        assert "rejected after trying 3 price level(s)" in text
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is True
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "rejected_all_levels"
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is None
+
+    def test_tolerance_fail_reports_odds_below_tolerance_and_is_skipped(self, monkeypatch):
+        """F34 bolded regression: used to claim 'sent to the bookmaker'."""
+        run = LadderRun(monkeypatch, payload="PIN:1.80")
+        assert run.run(cfg=_cfg(odds_tolerance=0.05)) is False
+        assert run.place_calls == []
+        text = "\n".join(run.sink)
+        assert "odds below tolerance" in text
+        assert "sent to the bookmaker" not in text
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "skipped_odds_tolerance"
+
+    def test_payload_builder_raise_is_a_tolerance_skip(self, monkeypatch):
+        run = LadderRun(monkeypatch, payload_raises=True)
+        assert run.run(cfg=_cfg(odds_tolerance=0.05)) is False
+        assert run.place_calls == []
+        text = "\n".join(run.sink)
+        assert "odds below tolerance" in text
+        assert "sent to the bookmaker" not in text
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+
+    def test_refresh_fail_reports_could_not_refresh_line_and_is_skipped(self, monkeypatch):
+        """F34 bolded regression: refresh failure never reached the bookmaker."""
+        rejected = ("rejected", {"Bookie": "ISN", "Status": "Rejected"})
+        run = LadderRun(
+            monkeypatch,
+            refresh_results=[False, False],
+            place_effects=[None, None, None],
+            poll_results=[rejected],
+        )
+        assert run.run() is False
+        text = "\n".join(run.sink)
+        assert "could not refresh line" in text
+        assert "sent to the bookmaker" not in text
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "skipped_no_fresh_line"
+
+    def test_submit_raise_reports_reason_and_stays_retryable(self, monkeypatch):
+        run = LadderRun(
+            monkeypatch,
+            refresh_results=[True, True],
+            place_effects=[RuntimeError("auth exploded")] * 3,
+        )
+        assert run.run() is False
+        text = "\n".join(run.sink)
+        assert "auth exploded" in text
+        assert "sent to the bookmaker" not in text
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "failed_transient"
+
+    def test_timeout_ref_confirms_placed_is_done(self, monkeypatch):
+        run = LadderRun(
+            monkeypatch,
+            poll_results=[("timeout", None)],
+            guard_result=GuardResult.DUPLICATE,
+        )
+        assert run.run() is True
+        text = "\n".join(run.sink)
+        assert "not re-placing" in text
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is True
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is None
+
+    def test_timeout_ref_unknown_is_skipped_and_not_claimed_sent(self, monkeypatch):
+        """F35: an unconfirmable reference used to be marked done and lost."""
+        run = LadderRun(
+            monkeypatch,
+            poll_results=[("timeout", None)],
+            guard_result=GuardResult.UNKNOWN,
+        )
+        cfg = _cfg(fail_closed_on_unknown_guard=True)
+        assert run.run(cfg=cfg) is False
+        text = "\n".join(run.sink)
+        assert "outcome unknown" in text
+        assert "sent to the bookmaker" not in text
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "skipped_guard_unknown"
+
+    def test_timeout_ref_clear_last_level_sent_but_replayable(self, monkeypatch):
+        """Flag off (shipped): reference confirms NOT placed, so the last-level
+        timeout is a genuinely-sent-but-unaccepted bet. It MAY say 'sent to the
+        bookmaker' but must stay replayable (F35)."""
+        run = LadderRun(
+            monkeypatch,
+            poll_results=[("timeout", None)],
+            guard_result=GuardResult.CLEAR,
+        )
+        assert run.run() is False
+        text = "\n".join(run.sink)
+        assert "sent to the bookmaker" in text
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "unknown_timeout"
+
+
+class TestImmediateBalance:
+    def test_insufficient_balance_is_skipped_not_done(self, monkeypatch):
+        run = ImmediateRun(monkeypatch, credit=1.0)
+        run.run(_resolved(stake=5.0), _cfg())
+        text = "\n".join(run.sink)
+        assert "Insufficient balance" in text
+        assert run.place_calls == []
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "skipped_insufficient_balance"
+
+    def test_sufficient_balance_places(self, monkeypatch):
+        run = ImmediateRun(monkeypatch, credit=1000.0)
+        run.run(_resolved(stake=5.0), _cfg())
+        assert len(run.place_calls) == 1
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is None
+
+
+# ---------------------------------------------------------------------------
+# M18 metric — false "sent to the bookmaker" claims under fault injection
+# ---------------------------------------------------------------------------
+
+
+def _measure_m18(patch) -> Dict[str, Any]:
+    """Fault-injection measurement for §3.4 M18.
+
+    The three skip paths that used to fall into the shared "sent to the
+    bookmaker" tail are driven; the metric counts how many of them emitted the
+    false claim. After the fix each must be 0.
+    """
+    runs = []
+
+    tolerance = LadderRun(patch, payload="PIN:1.80")
+    tolerance.run(_cfg(odds_tolerance=0.05))
+    runs.append(tolerance)
+
+    rejected = ("rejected", {"Bookie": "ISN", "Status": "Rejected"})
+    refresh = LadderRun(
+        patch,
+        refresh_results=[False, False],
+        place_effects=[None, None, None],
+        poll_results=[rejected],
+    )
+    refresh.run()
+    runs.append(refresh)
+
+    submit = LadderRun(
+        patch,
+        refresh_results=[True, True],
+        place_effects=[RuntimeError("boom")] * 3,
+    )
+    submit.run()
+    runs.append(submit)
+
+    false_claims = sum(
+        1 for r in runs if any("sent to the bookmaker" in m for m in r.sink)
+    )
+    return {"scenarios": len(runs), "M18_false_sent_claims": false_claims}
+
+
+class TestM18:
+    def test_no_false_sent_claims_for_skip_paths(self, monkeypatch):
+        report = _measure_m18(monkeypatch)
+        assert report["scenarios"] == 3
+        assert report["M18_false_sent_claims"] == 0
+
+
+if __name__ == "__main__":
+    import json
+
+    patch = _ManualPatch()
+    try:
+        print(json.dumps(_measure_m18(patch), indent=2))
+    finally:
+        patch.restore()

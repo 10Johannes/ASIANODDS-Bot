@@ -1,10 +1,97 @@
 from __future__ import annotations
+import logging
 import re
+from enum import Enum
 from typing import Any, Dict, Optional
 
 from .api import AsianOddsClient
-from .resolver import _find_hdp_game, _find_ou_game, _parse_feed_line_value
+from .betting import derive_game_type
+from .resolver import (
+    _find_hdp_game,
+    _find_ou_game,
+    _parse_feed_line_value,
+    _normalize_participant_name,
+    _strip_api_team_name,
+    _SAFE_BRAND_TOKENS,
+)
 from . import feed_mirror
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Guard vocabulary (plan section 3.1)
+# ---------------------------------------------------------------------------
+# Every safety check on the money path answers one of three things: the danger is
+# present (DUPLICATE), absent (CLEAR), or undeterminable (UNKNOWN). Collapsing
+# UNKNOWN into CLEAR is the root cause of F32/F40 and the F30/F31 interaction:
+# the guard could not prove the bet was safe, and treated "could not prove" as
+# "safe". Keeping the three values distinct lets the *policy* -- one config flag
+# -- decide what UNKNOWN means, instead of freezing that decision into a bool at
+# the guard.
+class GuardResult(Enum):
+    DUPLICATE = "duplicate"   # positively confirmed present -> always block
+    CLEAR = "clear"           # positively confirmed absent  -> allow
+    UNKNOWN = "unknown"       # could not determine           -> policy decides
+
+    def blocks(self, fail_closed: bool = False) -> bool:
+        """Whether this result blocks the bet under the given policy.
+
+        DUPLICATE always blocks and CLEAR never does; only UNKNOWN is policy-
+        dependent. ``fail_closed=False`` reproduces the pre-3.2 behaviour exactly,
+        which is what ships first and what the corpus baseline pins.
+        """
+        if self is GuardResult.DUPLICATE:
+            return True
+        if self is GuardResult.CLEAR:
+            return False
+        return bool(fail_closed)
+
+
+# The shipped default. New config keys default to current behaviour (plan section
+# 3.2): fail-closed is opt-in, flipped only after M15/M16 are measured.
+FAIL_CLOSED_ON_UNKNOWN_GUARD = False
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    """Coerce a config value without letting the string "false" read as true."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    if value is None:
+        return default
+    return bool(value)
+
+
+def fail_closed_on_unknown(cfg: Optional[Dict[str, Any]]) -> bool:
+    """Whether UNKNOWN guard results must hold the bet back."""
+    if not isinstance(cfg, dict):
+        return FAIL_CLOSED_ON_UNKNOWN_GUARD
+    if "fail_closed_on_unknown_guard" not in cfg:
+        return FAIL_CLOSED_ON_UNKNOWN_GUARD
+    return _as_bool(
+        cfg.get("fail_closed_on_unknown_guard"), FAIL_CLOSED_ON_UNKNOWN_GUARD
+    )
+
+
+def guard_blocks(result: GuardResult, cfg: Optional[Dict[str, Any]]) -> bool:
+    """Apply the fail-closed policy to a guard result (plan section 3.2)."""
+    return result.blocks(fail_closed=fail_closed_on_unknown(cfg))
+
+
+def combine_guard_results(*results: GuardResult) -> GuardResult:
+    """Lattice join for independent checks of the same claim.
+
+    DUPLICATE beats UNKNOWN beats CLEAR: if any check positively finds a duplicate
+    we block, and only if none does but some check is undeterminable do we fall
+    back to UNKNOWN.
+    """
+    if any(r is GuardResult.DUPLICATE for r in results):
+        return GuardResult.DUPLICATE
+    if any(r is GuardResult.UNKNOWN for r in results):
+        return GuardResult.UNKNOWN
+    return GuardResult.CLEAR
 
 
 async def enrich_from_odds(client: AsianOddsClient, bet_info: Dict[str, Any]) -> bool:
@@ -91,7 +178,11 @@ async def enrich_from_odds(client: AsianOddsClient, bet_info: Dict[str, Any]) ->
                 matching_games = filtered
         
         # Extract odds based on game type
-        game_type = bet_info.get("gameType", "H")  # H=Handicap, O=OverUnder, X=1X2
+        game_type = bet_info.get("gameType") or derive_game_type(bet_info.get("market_type"))
+        if game_type not in ("H", "O", "X"):
+            # F36: never guess Handicap for an unrecognised market -- that
+            # would enrich odds for the wrong market. Fail closed.
+            return False
         handicap = bet_info.get("handicap")
         
         if game_type == "H":  # Handicap
@@ -199,70 +290,196 @@ def _parse_bookie_odds_to_bet_info(bookie_odds_str: str, bet_info: Dict[str, Any
         break
 
 
-def is_duplicate_running_bet(client: AsianOddsClient, bet_info: Dict[str, Any]) -> bool:
+# ---------------------------------------------------------------------------
+# F31 -- duplicate-guard naming (canonical equality, never substring)
+# ---------------------------------------------------------------------------
+# Explicit club alias table. Keys and values are `_normalize_participant_name`
+# output *after* safe brand tokens are dropped. ONLY the duplicate guard consumes
+# this.
+#
+# Why an alias table is acceptable here but not in the resolver's scorer: an alias
+# is an *assertion* that two strings are the same club. A wrong alias in the
+# duplicate guard only blocks a bet (loses one wager -- the safe direction). The
+# same alias in the resolver would make it bet the wrong team (the dangerous
+# direction), which is exactly why `resolver.score_participant_match` refuses to
+# guess nicknames. Keep this list short and curated; anything absent falls back to
+# exact canonical equality, so an unlisted abbreviation is a miss, never a wrong
+# bet.
+_CLUB_ALIASES = {
+    "man utd": "manchester united",
+    "man united": "manchester united",
+    "mufc": "manchester united",
+    "man city": "manchester city",
+    "mcfc": "manchester city",
+    "wolves": "wolverhampton wanderers",
+    "wolverhampton": "wolverhampton wanderers",
+}
+
+
+def canonical_team_name_for_duplicate_check(name: Any) -> str:
+    """Canonicalise a team name for the duplicate guard (F31).
+
+    Resolves the duplicate-guard-only alias table, then drops safe brand tokens
+    ("AS Roma" -> "roma"). Two names denote the same team *for duplicate purposes*
+    iff this returns the same string for both.
+
+    Deliberately stricter than ``resolver._participant_names_match``: no prefix and
+    no fuzzy similarity, because the guard must not conflate "Inter" with "Inter
+    Miami" or "Barcelona" with "Barcelona W". An alias asserts identity; a prefix
+    only guesses it.
     """
-    Check if there's already a running bet that matches this selection.
-    
-    GetRunningBets/GetBets response fields (actual API):
-      HomeName, AwayName, BetType, GameType, HdpOrGoal, Odds, Status,
-      ReferenceNumber, BetPlacementReference, Bookie, Stake, Currency
-    
-    BetType values:
-      HDP: "HDP Home", "HDP Away"
-      1X2: "1" (Home), "2" (Away), "X" (Draw)
-      O/U: "Over", "Under"
+    norm = _normalize_participant_name(_strip_api_team_name(name))
+    if not norm:
+        return ""
+    core = [t for t in norm.split() if t not in _SAFE_BRAND_TOKENS]
+    stripped = " ".join(core) or norm
+    return _CLUB_ALIASES.get(stripped, stripped)
+
+
+# BetType -> the side it selects, per game type. Kept explicit: the API has a
+# fixed vocabulary, and a typo here silently disables the guard (a false negative)
+# or blocks the wrong side (a false positive).
+_HDP_SIDE = {"hdp home": "home", "hdp away": "away"}
+_OU_SIDE = {"over": "over", "under": "under"}
+_X_SIDE = {
+    "1": "home", "2": "away", "x": "draw",
+    "1x2 home": "home", "1x2 away": "away", "1x2 draw": "draw",
+}
+
+
+def _running_bet_side(bet_type: str, game_type: str) -> Optional[str]:
+    """Which side a running bet's ``BetType`` selects, in the row's own order."""
+    bt = (bet_type or "").strip().lower()
+    table = {"H": _HDP_SIDE, "O": _OU_SIDE, "X": _X_SIDE}.get(game_type)
+    if table is None:
+        table = {**_HDP_SIDE, **_OU_SIDE, **_X_SIDE}
+    return table.get(bt)
+
+
+def _candidate_side(selection_type: Any, game_type: str) -> Optional[str]:
+    """Which side the candidate bet selects. ``None`` means "cannot tell"."""
+    st = (str(selection_type) if selection_type is not None else "").strip().lower()
+    if not st:
+        return None
+    if game_type == "O":
+        if st in ("over", "home"):
+            return "over"
+        if st in ("under", "away"):
+            return "under"
+        return None
+    if st == "draw":
+        return "draw"
+    if st == "home":
+        return "home"
+    if st == "away":
+        return "away"
+    return None
+
+
+def _flip_side(side: Optional[str]) -> Optional[str]:
+    """Mirror a side for a running bet listed in the opposite team order."""
+    return {"home": "away", "away": "home", "over": "under", "under": "over"}.get(side, side)
+
+
+def _line_value(v: Any) -> Optional[float]:
+    """Parse a handicap/goal line to a float, or ``None`` when not a number."""
+    if v is None:
+        return None
+    s = str(v).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_duplicate_running_bet(
+    client: AsianOddsClient, bet_info: Dict[str, Any]
+) -> GuardResult:
+    """Is this selection already running on the book? (F31)
+
+    Teams are compared by *canonical equality* through
+    :func:`canonical_team_name_for_duplicate_check`, never by substring
+    containment. Containment both under-matched ("Man Utd" vs "Manchester United"
+    placed a second bet) and over-matched ("Inter" vs "Inter Miami" dropped a valid
+    one); the two errors pull in opposite directions and came from the same lines.
+
+    The side is compared too, so the opposite side of the same fixture is not a
+    duplicate. When ``selection_type`` is absent the side is treated as unknown and
+    any side on the same fixture blocks: placing with the side unknown risks the
+    double bet this guard exists to prevent (corpus row D22).
+
+    ``GetRunningBets`` rows carry no ``GameId`` (see api.py:930), so matching stays
+    name-based; a curated alias table covers the common contractions. Residual
+    risk: an abbreviation absent from the table is a miss, not a wrong bet.
     """
-    home = (bet_info.get("ao_home") or bet_info.get("home") or "").strip().lower()
-    away = (bet_info.get("ao_away") or bet_info.get("away") or "").strip().lower()
-    selection_type = (bet_info.get("selection_type") or "home").lower()
-    game_type = (bet_info.get("gameType") or "H")
-    
-    # Map to API BetType strings
-    if game_type == "H":
-        target_bet_types = {"HDP Home"} if selection_type == "home" else {"HDP Away"}
-    elif game_type == "O":
-        target_bet_types = {"Over"} if selection_type in ("over", "home") else {"Under"}
-    elif game_type == "X":
-        if selection_type == "draw":
-            target_bet_types = {"X", "1X2 Draw"}
-        elif selection_type == "home":
-            target_bet_types = {"1", "1X2 Home"}
-        else:
-            target_bet_types = {"2", "1X2 Away"}
-    else:
-        target_bet_types = set()
-    
+    canon_home = canonical_team_name_for_duplicate_check(
+        bet_info.get("ao_home") or bet_info.get("home") or ""
+    )
+    canon_away = canonical_team_name_for_duplicate_check(
+        bet_info.get("ao_away") or bet_info.get("away") or ""
+    )
+    if not (canon_home and canon_away):
+        # No fixture to compare. "Could not compare" is UNKNOWN under section 3.1,
+        # not "clear": the guard cannot prove the bet is safe. The fail-open policy
+        # (the shipped default) still allows it.
+        return GuardResult.UNKNOWN
+
+    game_type = bet_info.get("gameType") or derive_game_type(bet_info.get("market_type"))
+    cand_side = _candidate_side(bet_info.get("selection_type"), game_type)
+    cand_line = _line_value(bet_info.get("handicap"))
+
     try:
         running = client.get_running_bets()
         bets = client.parse_running_bets(running)
-        
+
         for b in bets:
-            b_home = (b.get("HomeName") or "").strip().lower()
-            b_away = (b.get("AwayName") or "").strip().lower()
-            b_bet_type = (b.get("BetType") or "").strip()
             b_status = (b.get("Status") or "").strip().lower()
-            
-            # Only check running bets
+            # Only running bets block. An empty status is treated as running
+            # (pinned: the API has returned "" for in-play rows).
             if b_status and b_status not in ("running", ""):
                 continue
-            
-            # Strip (Sets)/(Games) suffix for comparison
-            import re as _re
-            b_home_clean = _re.sub(r"\s*\([^)]+\)\s*$", "", b_home).strip()
-            b_away_clean = _re.sub(r"\s*\([^)]+\)\s*$", "", b_away).strip()
-            
-            if not (b_home_clean and b_away_clean and home and away):
+
+            b_home = canonical_team_name_for_duplicate_check(b.get("HomeName") or "")
+            b_away = canonical_team_name_for_duplicate_check(b.get("AwayName") or "")
+            if not (b_home and b_away):
                 continue
-            if b_home_clean not in home and home not in b_home_clean:
+
+            if b_home == canon_home and b_away == canon_away:
+                reversed_names = False
+            elif b_home == canon_away and b_away == canon_home:
+                reversed_names = True
+            else:
                 continue
-            if b_away_clean not in away and away not in b_away_clean:
+
+            side = _running_bet_side(b.get("BetType") or "", game_type)
+            if reversed_names:
+                side = _flip_side(side)
+
+            if cand_side is None:
+                # Candidate side unknown: cannot rule out a duplicate, so block.
+                if side is None:
+                    continue
+            elif side != cand_side:
                 continue
-            
-            # Match on bet type
-            if not target_bet_types or b_bet_type in target_bet_types:
-                return True
-                
-    except Exception:
-        pass
-    
-    return False
+
+            # A different handicap/goal line is a different bet, so it must not
+            # block. Only enforced when both sides expose a comparable number.
+            if cand_line is not None:
+                b_line = _line_value(b.get("HdpOrGoal"))
+                if b_line is not None and b_line != cand_line:
+                    continue
+
+            return GuardResult.DUPLICATE
+
+    except Exception as exc:
+        # F32 (fixed in section 3.2): a lookup failure used to collapse to "not a
+        # duplicate" -- the dangerous direction. It is genuinely UNKNOWN, so the
+        # config flag, not the exception, decides whether to hold the bet.
+        logger.warning(
+            "duplicate-guard running-bets lookup failed; treating as UNKNOWN: %s", exc
+        )
+        return GuardResult.UNKNOWN
+
+    return GuardResult.CLEAR

@@ -1,0 +1,113 @@
+name: CI
+
+# Phase 0 §0.5. The suite is the safety harness for every later phase, and a
+# harness nobody runs is a harness that silently rots: all the mutation-proving
+# done so far (16 reverted mutations, each caught) is only durable if the tests
+# run on every push. Nothing here gates a merge by itself -- branch protection is
+# configured in repository settings, which this file cannot set.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      # 3.11 and 3.12 are the two supported legs: 3.9 and 3.10 are both past
+      # end-of-life, so carrying them buys nothing. The language floor is
+      # actually lower than that -- the newest stdlib feature used anywhere is
+      # asyncio.to_thread (3.9) -- but an untested floor is not a guarantee, so
+      # the matrix starts where the versions are still maintained.
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # requirements.lock, not requirements.txt. The lock is the recorded,
+      # fully-pinned set this suite was verified against; requirements.txt stays
+      # unpinned deliberately for the live Windows deployment. colorama is
+      # listed there as Windows-only but ships a universal wheel, so this
+      # resolves cleanly on Linux.
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock
+
+      - name: Run the suite
+        run: python -m pytest -q
+
+      # A test that writes config.json or state.json is the F43 failure mode
+      # reproduced inside CI: a real config write from a unit test, against the
+      # checked-in live configuration. These two files hold stakes and force
+      # flags, so a suite that edits them is a suite with side effects, and a
+      # dirty tree here means the test wrote to the repo rather than a fixture.
+      - name: Assert the suite did not mutate tracked state files
+        run: |
+          if ! git diff --exit-code -- config.json state.json; then
+            echo "::error::The test suite modified config.json or state.json."
+            echo "Tests must use fixtures or monkeypatched paths, never the real files."
+            exit 1
+          fi
+
+  socket-guard:
+    name: socket guard fires on CI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install --upgrade pip && python -m pip install -r requirements.lock
+
+      # The guard monkeypatches socket.socket.connect and socket.getaddrinfo.
+      # That works identically on Linux to the Windows dev box, but "works on my
+      # machine" is exactly the claim CI exists to check, and the failure mode if
+      # it ever silently degrades is severe: the suite regains the ability to
+      # place a real bet against the live bookmaker.
+      #
+      # These tests assert that connecting to a public host RAISES. If the guard
+      # were neutered they would attempt a real connection, so they cannot pass
+      # vacuously.
+      - name: Prove the guard blocks live API access
+        run: python -m pytest tests/test_socket_guard.py -v
+
+  lint:
+    name: ruff (advisory)
+    runs-on: ubuntu-latest
+    # Advisory by design. There is no lint baseline in this repo and the code has
+    # ~42 print() call sites plus no formatting standard; a blocking ruff gate
+    # would fail on day one with so much noise that nobody would read it, which
+    # is the same reasoning that rules out mypy here. This job reports drift.
+    # Promote it to blocking once a baseline commit exists and the remaining
+    # count is small enough to fix in one pass.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        run: python -m pip install ruff
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Format check
+        run: ruff format --check .

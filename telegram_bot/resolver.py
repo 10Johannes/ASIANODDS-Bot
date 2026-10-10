@@ -8,7 +8,12 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional, List
 from .logger import log_message, format_bet_context
 from .api import AsianOddsClient
-from .betting import placement_entry_price, format_bookie_price_for_api
+from .betting import (
+    placement_entry_price,
+    format_bookie_price_for_api,
+    derive_game_type,
+    derive_odds_name,
+)
 from . import feed_mirror
 
 
@@ -116,8 +121,13 @@ def _league_name_matches(bet_title: str, league_name: str) -> bool:
     if not bet_norm or not league_norm:
         return False
 
-    # Avoid matching specialized leagues (e.g., Corners) unless explicitly requested
-    special_tokens = ["corners", "cards", "bookings", "offsides", "penalties", "shots"]
+    # Avoid matching specialized leagues (e.g., Corners) unless explicitly requested.
+    # Kept in step with `_is_derivative_market_event` so the two guards agree on
+    # what counts as a side market.
+    special_tokens = [
+        "corners", "cards", "bookings", "offsides", "penalties", "shots",
+        "shots on target", "team total",
+    ]
     for token in special_tokens:
         if token in league_norm and token not in bet_norm:
             return False
@@ -132,12 +142,16 @@ def _league_name_matches(bet_title: str, league_name: str) -> bool:
     league_tokens = set(league_norm.split())
     overlap = bet_tokens & league_tokens
 
-    if len(overlap) >= 2:
-        return True
-
     if overlap:
         coverage = len(overlap) / max(1, len(bet_tokens))
-        if coverage >= 0.6:
+        if len(bet_tokens) >= 3 and len(league_tokens) >= 3:
+            # Two shared words in two long titles is how a tip for one league
+            # gets placed in another (“UEFA Champions League” vs “UEFA Europa
+            # League”). When both sides are long, demand three shared words.
+            if len(overlap) >= 3 and coverage >= 0.6:
+                return True
+        elif coverage >= 0.6:
+            # Short, explicit names: coverage of the tip title is the signal.
             return True
 
     # Special handling for tennis tournaments - be more lenient
@@ -228,57 +242,121 @@ def _is_derivative_market_event(home: Optional[str], away: Optional[str]) -> boo
     return any(marker in combined for marker in markers)
 
 
-def _participant_names_match(a: Optional[str], b: Optional[str]) -> bool:
+# Brand tokens carry no team identity. Dropping them *for comparison only* is a
+# pure recall win: "AS Roma" becomes "Roma", "Sporting CP" becomes "Sporting".
+_SAFE_BRAND_TOKENS = frozenset({
+    "fc", "cf", "afc", "sc", "ac", "as", "ssc", "fck", "fk", "club", "cal",
+    "cp", "04", "05", "09", "11", "96", "1899", "1846",
+})
+
+# Qualifier tokens DO carry identity: "Barcelona" and "Barcelona Women" are two
+# different teams, as are "Benfica" and "Benfica B". A name that is another name
+# plus one of these is never the same team, however similar the base looks.
+_IDENTITY_TOKENS = frozenset({
+    "women", "w", "ladies", "b", "ii", "iii", "castilla", "reserves",
+    "academy", "youth", "next", "u17", "u18", "u19", "u20", "u21", "u23",
+})
+
+# Minimum confidence `_participant_names_match` accepts. Deliberately above the
+# surname-only (0.55) and substring (0.60) scores: those are recorded for
+# diagnostics but must never, on their own, resolve a fixture. A guess here is a
+# bet on the wrong team.
+NAME_MATCH_MIN_CONFIDENCE = 0.90
+
+
+def score_participant_match(a: Optional[str], b: Optional[str]) -> tuple:
+    """Grade how strongly two participant names denote the same team/person.
+
+    Returns ``(confidence, rule_name)``. Confidence is in ``[0.0, 1.0]``; ``0.0``
+    means "cannot be the same entity" (an identity-qualifier clash, or an empty
+    name), not merely "weak". The rule name makes every decision explainable in a
+    log — which the old bool-returning matcher could not be, and which is what the
+    margin-over-runner-up rule consumes.
+
+    The scorer deliberately does not guess nicknames/contractions ("Wolves",
+    "Man Utd"): those are not derivable from the strings, so a heuristic that
+    reaches them also reaches the wrong club. Add an alias table for those.
     """
-    Match participant names with tolerance for abbreviations/hyphenation.
-    Example: "Felix Auger-Aliassime" vs "F Auger Aliassime".
-    """
-    na = _normalize_participant_name(a)
-    nb = _normalize_participant_name(b)
+    na = _normalize_participant_name(_strip_api_team_name(a))
+    nb = _normalize_participant_name(_strip_api_team_name(b))
     if not na or not nb:
-        return False
+        return 0.0, "empty"
+
+    ta = [t for t in na.split() if t]
+    tb = [t for t in nb.split() if t]
+    set_a, set_b = set(ta), set(tb)
+
+    # A qualifier on exactly one side means two different teams. Checked before
+    # any similarity rule, because the base names are otherwise identical.
+    if (set_a & _IDENTITY_TOKENS) != (set_b & _IDENTITY_TOKENS):
+        return 0.0, "identity_token_mismatch"
+
     if na == nb:
-        return True
+        return 1.0, "exact"
 
-    # Common tennis transliterations (e.g. Jurij Rodionov vs Yuriy Rodionov).
-    ta = [t for t in na.split() if t]
-    tb = [t for t in nb.split() if t]
-    if len(ta) >= 2 and len(tb) >= 2 and ta[-1] == tb[-1]:
-        if ta[0][:2] == tb[0][:2] or ta[0][0] == tb[0][0]:
-            return True
+    # Compare with brand tokens dropped, but never empty a name entirely (a club
+    # literally called "FC" still has to compare as "fc").
+    core_a = [t for t in ta if t not in _SAFE_BRAND_TOKENS] or ta
+    core_b = [t for t in tb if t not in _SAFE_BRAND_TOKENS] or tb
+    str_a, str_b = " ".join(core_a), " ".join(core_b)
+    set_ca, set_cb = set(core_a), set(core_b)
 
-    # Substring containment can handle short/long variants.
-    if (len(na) >= 6 and na in nb) or (len(nb) >= 6 and nb in na):
-        return True
+    if str_a == str_b:
+        return 0.98, "brand_equal"
+    if set_ca == set_cb:
+        return 0.98, "token_set_equal"
 
-    # Full token containment: the shorter name's tokens all appear in the longer
-    # name (e.g. tip "Nafta" vs API "ND Nafta 1903", or "Mura" vs "NS Mura").
-    ta = [t for t in na.split() if t]
-    tb = [t for t in nb.split() if t]
-    if ta and tb:
-        smaller, larger = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
-        if len(smaller) <= 2 and set(smaller) <= set(larger):
-            return True
+    # Prefix abbreviation: the shorter name opens the longer one ("Bayern" ~
+    # "Bayern Munich", "Inter" ~ "Inter Miami"). High confidence, because the
+    # extra words are the tail of the club's own name, not a shared surname.
+    if (len(core_a) <= len(core_b) and core_b[: len(core_a)] == core_a) or (
+        len(core_b) <= len(core_a) and core_a[: len(core_b)] == core_b
+    ):
+        return 0.92, "prefix_abbreviation"
 
-    ta = [t for t in na.split() if t]
-    tb = [t for t in nb.split() if t]
-    if not ta or not tb:
-        return False
+    # Any other containment shares a *tail* ("Madrid" ~ "Real Madrid") or a
+    # mid-name token ("Nafta" ~ "ND Nafta 1903"). Weak: the shared token may be a
+    # city or a surname and several clubs may own it. Below the accept cut.
+    if set_ca <= set_cb or set_cb <= set_ca:
+        return 0.55, "surname_only"
 
-    # Last-name(s) often carry strongest identity in tennis feeds.
+    # First-token abbreviation with an otherwise identical tail: "F Auger
+    # Aliassime" vs "Felix Auger Aliassime", "M City" vs "Manchester City".
+    if len(core_a) >= 2 and len(core_b) >= 2 and core_a[1:] == core_b[1:]:
+        fa, fb = core_a[0], core_b[0]
+        if (
+            fa == fb
+            or fa.startswith(fb)
+            or fb.startswith(fa)
+            or (fa[0] == fb[0] and (len(fa) == 1 or len(fb) == 1))
+        ):
+            return 0.95, "initial_abbreviation"
+
+    # Surname-only: same final token, everything else differs. Real, but weak —
+    # "Madrid" could be Real or Atletico, so this stays below the accept cut.
     if ta[-1] == tb[-1]:
-        return True
-    if len(ta) >= 2 and len(tb) >= 2 and ta[-2:] == tb[-2:]:
-        return True
+        return 0.55, "surname_only"
 
-    # Token overlap fallback for multi-part names.
-    overlap = set(ta) & set(tb)
-    if len(overlap) >= 2:
-        return True
+    # Substring containment used to be accepted outright — this is the F28 bug.
+    # Kept as a diagnostic score, still below the cut.
+    if (len(na) >= 6 and na in nb) or (len(nb) >= 6 and nb in na):
+        return 0.60, "substring"
 
-    # Fuzzy fallback as a last resort.
-    score = difflib.SequenceMatcher(None, na, nb).ratio()
-    return score >= 0.82
+    ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+    if ratio >= 0.90:
+        return ratio, "fuzzy"
+    return ratio, "fuzzy_below"
+
+
+def _participant_names_match(a: Optional[str], b: Optional[str]) -> bool:
+    """True when two names denote the same participant.
+
+    Thin wrapper over :func:`score_participant_match`: the threshold is the
+    accept decision, the rules are the evidence. Kept as a bool because the
+    resolver asks "is this the match?" in ~15 places; callers that need to weigh
+    the strength of a match call the scorer directly.
+    """
+    return score_participant_match(a, b)[0] >= NAME_MATCH_MIN_CONFIDENCE
 
 
 def _extract_odds_from_bookie_string(bookie_odds_str: str, bookie: str) -> Optional[float]:
@@ -363,6 +441,81 @@ def _strip_tennis_unit_tag(name: Optional[str]) -> str:
 def _name_for_matching(name: Optional[str]) -> str:
     """Normalize a name for participant matching (strip unit tags and API suffixes)."""
     return _strip_api_team_name(_strip_tennis_unit_tag(name))
+
+
+# Two candidate fixtures scoring within this of each other are treated as an
+# ambiguity: feed order must not decide which team the tip meant.
+AMBIGUOUS_CANDIDATE_MARGIN = 0.05
+
+
+def _candidate_pair_score(
+    match: Dict[str, Any], tip_home: str, tip_away: str
+) -> float:
+    """Confidence that a feed row is the fixture the tip meant (best orientation)."""
+    h = _name_for_matching(match.get("HomeTeam", {}).get("Name", ""))
+    a = _name_for_matching(match.get("AwayTeam", {}).get("Name", ""))
+    forward = min(
+        score_participant_match(h, tip_home)[0],
+        score_participant_match(a, tip_away)[0],
+    )
+    reverse = min(
+        score_participant_match(h, tip_away)[0],
+        score_participant_match(a, tip_home)[0],
+    )
+    return max(forward, reverse)
+
+
+def choose_unambiguous_match(
+    candidates: List[Dict[str, Any]],
+    bet_info: Dict[str, Any],
+    *,
+    margin: float = AMBIGUOUS_CANDIDATE_MARGIN,
+):
+    """Pick the single best candidate fixture, or refuse when two are too close.
+
+    `candidates` are feed rows that already passed the name/league/state filters.
+    Rows describing the *same* physical fixture (same team pair, possibly swapped,
+    possibly split across MatchIds) collapse into one entry. If the best two
+    *distinct* fixtures score within `margin`, return ``(None, reason)`` so the
+    caller skips rather than letting feed order pick a side.
+
+    Returns ``(match_or_None, reason_or_None)``. A reason of ``None`` with a match
+    of ``None`` means "no candidates".
+    """
+    if not candidates:
+        return None, None
+
+    tip_home = _name_for_matching(bet_info.get("home"))
+    tip_away = _name_for_matching(bet_info.get("away"))
+
+    groups: Dict[frozenset, tuple] = {}
+    for match in candidates:
+        h = _name_for_matching(match.get("HomeTeam", {}).get("Name", ""))
+        a = _name_for_matching(match.get("AwayTeam", {}).get("Name", ""))
+        key = frozenset({h, a})
+        score = _candidate_pair_score(match, tip_home, tip_away)
+        current = groups.get(key)
+        if current is None or score > current[0]:
+            groups[key] = (score, match)
+
+    ranked = sorted(groups.values(), key=lambda item: item[0], reverse=True)
+    best_score, best_match = ranked[0]
+
+    if len(ranked) >= 2:
+        second_score, second_match = ranked[1]
+        if best_score - second_score < margin:
+            def _label(m: Dict[str, Any]) -> str:
+                hh = (m.get("HomeTeam") or {}).get("Name", "")
+                aa = (m.get("AwayTeam") or {}).get("Name", "")
+                return f"{hh} vs {aa}"
+
+            return None, (
+                f"Ambiguous fixture: {_label(best_match)} and "
+                f"{_label(second_match)} both match the tip "
+                f"({best_score:.2f} vs {second_score:.2f}); refusing to guess."
+            )
+
+    return best_match, None
 
 
 def _feed_entry_has_unit(home_raw: str, away_raw: str, preferred_unit: str) -> bool:
@@ -484,27 +637,77 @@ def _find_hdp_game(
     return None
 
 
+# The verifier runs after resolution and must be at least as strict. It accepts a
+# match only if it is near-certain (>= 0.95) or comes from a *structural* rule
+# (an abbreviation the resolver is explicitly allowed to make). A plain fuzzy
+# score in [0.90, 0.95) is not enough to bet on: it is exactly the band where a
+# wrong team can hide behind a similar spelling.
+NAME_VERIFY_MIN_CONFIDENCE = 0.95
+
+_STRUCTURAL_NAME_RULES = frozenset({
+    "exact", "brand_equal", "token_set_equal", "prefix_abbreviation",
+    "initial_abbreviation",
+})
+
+
+def _verify_pair_confidence(
+    api_home: str, api_away: str, tip_home: str, tip_away: str
+) -> tuple:
+    """Best orientation of the resolved pair, as ``(pair_confidence, (rule_h, rule_a))``.
+
+    Pair confidence is the weaker of the two participant scores, because a match
+    is only as good as its worst side: one exact name and one wrong team is not a
+    match. Both orientations are tried because the tip may list the players in the
+    opposite order to the feed.
+    """
+    fh = score_participant_match(api_home, tip_home)
+    fa = score_participant_match(api_away, tip_away)
+    rh = score_participant_match(api_home, tip_away)
+    ra = score_participant_match(api_away, tip_home)
+    forward = (min(fh[0], fa[0]), (fh[1], fa[1]))
+    reverse = (min(rh[0], ra[0]), (rh[1], ra[1]))
+    return forward if forward[0] >= reverse[0] else reverse
+
+
 def verify_resolved_players(bet_info: Dict[str, Any]) -> Optional[str]:
-    """Return an error message when the resolved API fixture doesn't match the tip players."""
+    """Return an error message when the resolved API fixture doesn't match the tip.
+
+    This is the last gate before money leaves the account, so it is deliberately
+    stricter than the resolver that produced the fixture. The resolver accepts a
+    confident match (>= ``NAME_MATCH_MIN_CONFIDENCE``); this gate additionally
+    requires the match to be *structural* unless it is near-certain, and requires
+    the resolved ``GameId`` to be present — without it the placement cannot name
+    the market it is about to bet.
+    """
     ao_home = bet_info.get("ao_home") or ""
     ao_away = bet_info.get("ao_away") or ""
     if not ao_home and not ao_away:
         return None
+
+    if not bet_info.get("gameId"):
+        return (
+            "Resolved fixture has no GameId: cannot confirm which market the tip "
+            "would bet."
+        )
+
     tip_home = _name_for_matching(bet_info.get("home"))
     tip_away = _name_for_matching(bet_info.get("away"))
     api_home = _name_for_matching(ao_home)
     api_away = _name_for_matching(ao_away)
-    if (
-        _participant_names_match(api_home, tip_home)
-        and _participant_names_match(api_away, tip_away)
-    ) or (
-        _participant_names_match(api_home, tip_away)
-        and _participant_names_match(api_away, tip_home)
+
+    confidence, rules = _verify_pair_confidence(
+        api_home, api_away, tip_home, tip_away
+    )
+    if confidence >= NAME_VERIFY_MIN_CONFIDENCE:
+        return None
+    if confidence >= NAME_MATCH_MIN_CONFIDENCE and all(
+        r in _STRUCTURAL_NAME_RULES for r in rules
     ):
         return None
     return (
         f"Resolved wrong match in feeds: API has {ao_home} vs {ao_away}, "
-        f"tip expects {bet_info.get('home')} vs {bet_info.get('away')}"
+        f"tip expects {bet_info.get('home')} vs {bet_info.get('away')} "
+        f"(best name-match confidence {confidence:.2f}, rules {list(rules)})"
     )
 
 
@@ -746,6 +949,8 @@ async def resolve_event_and_line(
 
             preferred_unit = (bet_info.get("preferred_resulting_unit") or "").strip().lower()
 
+            _skip_reason_before = bet_info.get("_skip_reason")
+            candidates: List[Dict[str, Any]] = []
             for match in matches:
                 home_raw = match.get("HomeTeam", {}).get("Name", "")
                 away_raw = match.get("AwayTeam", {}).get("Name", "")
@@ -802,12 +1007,23 @@ async def resolve_event_and_line(
                 if match_id is None or league_id_val is None:
                     continue
 
-                # Found a match
-                game_id = match_id
-                league_id = league_id_val
-                market_type_id = match.get("MarketTypeId", mkt_type)
-                matched_match = match
-                break
+                candidates.append(match)
+
+            if game_id is None and candidates:
+                chosen, ambiguous = choose_unambiguous_match(candidates, bet_info)
+                if ambiguous:
+                    bet_info["_skip_reason"] = ambiguous
+                    bet_info["_no_retry"] = True
+                    break
+                if chosen is not None:
+                    # A sibling row rejected as live/prematch may have left a
+                    # skip reason behind; it does not describe the row we chose.
+                    if not _skip_reason_before:
+                        bet_info.pop("_skip_reason", None)
+                    game_id = chosen.get("MatchId")
+                    league_id = chosen.get("LeagueId")
+                    market_type_id = chosen.get("MarketTypeId", mkt_type)
+                    matched_match = chosen
 
             if game_id is not None:
                 # Collect ALL games for this team matchup (may span multiple MatchIds
@@ -869,6 +1085,8 @@ async def resolve_event_and_line(
                     feed_mirror.merge_feeds(sport_id, mkt_type, feeds_data)
                 matches = feed_mirror.query_matches(sport_id, mkt_type)
 
+                _skip_reason_before = bet_info.get("_skip_reason")
+                candidates = []
                 for match in matches:
                     home_name = _strip_api_team_name(match.get("HomeTeam", {}).get("Name", ""))
                     away_name = _strip_api_team_name(match.get("AwayTeam", {}).get("Name", ""))
@@ -907,11 +1125,21 @@ async def resolve_event_and_line(
                     if match_id is None or league_id_val is None:
                         continue
 
-                    game_id = match_id
-                    league_id = league_id_val
-                    market_type_id = match.get("MarketTypeId", mkt_type)
-                    matched_match = match
-                    break
+                    candidates.append(match)
+
+                if game_id is None and candidates:
+                    chosen, ambiguous = choose_unambiguous_match(candidates, bet_info)
+                    if ambiguous:
+                        bet_info["_skip_reason"] = ambiguous
+                        bet_info["_no_retry"] = True
+                        break
+                    if chosen is not None:
+                        if not _skip_reason_before:
+                            bet_info.pop("_skip_reason", None)
+                        game_id = chosen.get("MatchId")
+                        league_id = chosen.get("LeagueId")
+                        market_type_id = chosen.get("MarketTypeId", mkt_type)
+                        matched_match = chosen
 
                 if game_id is not None:
                     preferred_unit = (bet_info.get("preferred_resulting_unit") or "").strip().lower()
@@ -1028,28 +1256,21 @@ async def resolve_event_and_line(
     bet_info["leagueId"] = league_id
     bet_info["marketTypeId"] = market_type_id
     
-    # Derive gameType from market_type for use by PlaceBet/GetPlacementInfo/duplicate check
-    market_lower = (bet_info.get("market_type") or "").lower()
-    if market_lower in ("ml match", "ml set 1"):
-        bet_info["gameType"] = "X"
-    elif market_lower in ("total points match", "team total points match"):
-        bet_info["gameType"] = "O"
-    else:
-        bet_info["gameType"] = "H"
-    
+    # F36: gameType comes from the single shared mapping (betting.derive_game_type).
+    # An unrecognised market is a skip -- never a silent handicap bet, which would
+    # bet a different market than the tip named.
+    game_type = derive_game_type(bet_info.get("market_type"))
+    if game_type is None:
+        bet_info["_skip_reason"] = (
+            f"Unrecognised market type {bet_info.get('market_type')!r}; refusing to "
+            "guess a market (a guessed 'H' would bet a different market)"
+        )
+        bet_info["_no_retry"] = True
+        return None
+    bet_info["gameType"] = game_type
+
     # Derive oddsName for duplicate checking
-    if bet_info["gameType"] == "X":
-        if bet_info.get("selection_type") == "draw":
-            bet_info["oddsName"] = "DrawOdds"
-        elif bet_info.get("selection_type") == "home":
-            bet_info["oddsName"] = "HomeOdds"
-        else:
-            bet_info["oddsName"] = "AwayOdds"
-    elif bet_info["gameType"] == "O":
-        side = (bet_info.get("side") or bet_info.get("selection_type", "OVER")).upper()
-        bet_info["oddsName"] = "OverOdds" if side == "OVER" else "UnderOdds"
-    else:
-        bet_info["oddsName"] = "HomeOdds" if bet_info.get("selection_type") == "home" else "AwayOdds"
+    bet_info["oddsName"] = derive_odds_name(game_type, bet_info)
     
     # Verify team mapping
     if bet_info.get("selection_type") != "draw" and matched_match:
@@ -1069,16 +1290,10 @@ async def resolve_event_and_line(
         elif selection_norm and ao_away_norm and _participant_names_match(selection_norm, ao_away_norm):
             bet_info["selection_type"] = "away"
     
-    # Update oddsName after team remapping to stay consistent
-    if bet_info["gameType"] == "X":
-        if bet_info.get("selection_type") == "draw":
-            bet_info["oddsName"] = "DrawOdds"
-        elif bet_info.get("selection_type") == "home":
-            bet_info["oddsName"] = "HomeOdds"
-        else:
-            bet_info["oddsName"] = "AwayOdds"
-    elif bet_info["gameType"] == "H":
-        bet_info["oddsName"] = "HomeOdds" if bet_info.get("selection_type") == "home" else "AwayOdds"
+    # Update oddsName after team remapping to stay consistent. (X and H only, as
+    # before: an Over/Under side is not remapped by the block above.)
+    if bet_info["gameType"] in ("X", "H"):
+        bet_info["oddsName"] = derive_odds_name(bet_info["gameType"], bet_info)
     
     # Extract odds from the already-fetched matching_games (no extra API call needed)
     best_game_for_id = None
