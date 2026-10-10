@@ -17,8 +17,10 @@ These tests:
   4. measure M15 (guard-UNKNOWN rate) and M16 (bets skipped due to UNKNOWN) so
      flipping the flag has a recorded baseline.
 
-The shipped default is ``fail_closed_on_unknown_guard = false``, so the flag-off
-behaviour in these tests IS the current production behaviour.
+The shipped default is ``fail_closed_on_unknown_guard = true`` since plan order 14
+(flipped after the M15/M16 baseline measured 5/5 fault-injected UNKNOWNs skipped
+and 0 fail-open when on), so the flag-on behaviour in these tests IS the current
+production behaviour.
 """
 from __future__ import annotations
 
@@ -163,14 +165,14 @@ class TestFailClosedPolicy:
     def test_default_constant_matches_shipped_config(self):
         from telegram_bot.config import DEFAULT_CONFIG
 
-        assert DEFAULT_CONFIG["fail_closed_on_unknown_guard"] is False
-        assert FAIL_CLOSED_ON_UNKNOWN_GUARD is False
+        assert DEFAULT_CONFIG["fail_closed_on_unknown_guard"] is True
+        assert FAIL_CLOSED_ON_UNKNOWN_GUARD is True
 
     @pytest.mark.parametrize(
         "cfg,expected",
         [
-            (None, False),
-            ({}, False),
+            (None, True),
+            ({}, True),
             ({"fail_closed_on_unknown_guard": False}, False),
             ({"fail_closed_on_unknown_guard": True}, True),
             ({"fail_closed_on_unknown_guard": "false"}, False),
@@ -184,8 +186,8 @@ class TestFailClosedPolicy:
     def test_fail_closed_coercion(self, cfg, expected):
         assert fail_closed_on_unknown(cfg) is expected
 
-    def test_flag_off_is_todays_behaviour(self):
-        """The shipped default allows an UNKNOWN through -- unchanged behaviour."""
+    def test_flag_off_allows_unknown(self):
+        """Explicit flag-off lets an UNKNOWN through -- the pre-order-14 behaviour."""
         assert guard_blocks(GuardResult.UNKNOWN, {"fail_closed_on_unknown_guard": False}) is False
 
     def test_flag_on_holds_unknown(self):

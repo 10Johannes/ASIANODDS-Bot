@@ -39,7 +39,7 @@ class GuardResult(Enum):
 
         DUPLICATE always blocks and CLEAR never does; only UNKNOWN is policy-
         dependent. ``fail_closed=False`` reproduces the pre-3.2 behaviour exactly,
-        which is what ships first and what the corpus baseline pins.
+        which was the shipped posture until plan order 14 flipped the default.
         """
         if self is GuardResult.DUPLICATE:
             return True
@@ -49,8 +49,10 @@ class GuardResult(Enum):
 
 
 # The shipped default. New config keys default to current behaviour (plan section
-# 3.2): fail-closed is opt-in, flipped only after M15/M16 are measured.
-FAIL_CLOSED_ON_UNKNOWN_GUARD = False
+# 3.2): fail-closed was opt-in while false. Plan order 14 flips it to true after
+# M15/M16 were measured (fault injection: 5/5 UNKNOWNs skipped when on, 0 fail-open).
+# An explicit value in config.json still wins over this fallback.
+FAIL_CLOSED_ON_UNKNOWN_GUARD = True
 
 
 def _as_bool(value: Any, default: bool = False) -> bool:

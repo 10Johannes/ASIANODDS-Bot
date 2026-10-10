@@ -113,11 +113,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # See telegram_bot/dry_run.py.
     "placement_dry_run": False,
     # Fail-closed policy for guard checks (F32/F40, plan section 3.2). When false
-    # (the shipped default, matching pre-3.2 behaviour) a guard that cannot
-    # determine the answer is treated as "not a problem". When true, an
-    # undeterminable guard holds the bet back. Flip only after M15/M16 are
-    # measured. See validation.guard_blocks.
-    "fail_closed_on_unknown_guard": False,
+    # (matching pre-3.2 behaviour) a guard that cannot determine the answer is
+    # treated as "not a problem". When true, an undeterminable guard holds the
+    # bet back. Shipped true since plan order 14 (flipped after M15/M16 were
+    # measured; fault injection: 5/5 UNKNOWNs skipped when on, 0 fail-open).
+    # See validation.guard_blocks.
+    "fail_closed_on_unknown_guard": True,
     # Tipster-specific settings
     "tipster_settings": {
         "default": {
