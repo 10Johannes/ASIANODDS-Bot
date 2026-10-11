@@ -1,6 +1,8 @@
 from __future__ import annotations
 import json
+import logging
 import math
+import threading
 import time
 import uuid
 from typing import Any, Dict, Literal, Optional, Tuple
@@ -10,6 +12,8 @@ from .metrics import record_placement
 from .dry_run import synthetic_place_result, synthetic_placement_reference
 
 PlacementOutcome = Literal["accepted", "rejected", "pending", "timeout"]
+
+logger = logging.getLogger(__name__)
 
 
 def format_bookie_price_for_api(price: float) -> str:
@@ -438,13 +442,58 @@ def _bet_row_acceptance(bet: Dict[str, Any], *, in_running: bool) -> PlacementOu
         return "accepted"
 
     status = str(bet.get("Status") or "").strip().lower()
-    if status in {"rejected", "cancelled", "void"}:
+    if status in {"rejected", "cancelled", "void", "deleted"}:
         return "rejected"
-    if status in {"won", "lost"}:
+    # "running"/"accepted" come from GetBetByReference, whose row for a bet that
+    # is on the book may not appear in the running list yet (F30: the poll no
+    # longer refetches that list every iteration, so the row's own status has to
+    # be able to say "accepted").
+    if status in {"won", "lost", "running", "accepted"}:
         return "accepted"
     if status == "pending":
         return "pending"
     return "pending"
+
+
+def _reference_lookup(
+    client: AsianOddsClient, ref: str
+) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
+    """One targeted ``GetBetByReference``, never raising (F30).
+
+    A failed lookup is logged and reported as ``(None, None)`` so the poll keeps
+    waiting: "could not check yet" is not "rejected".
+    """
+    lookup = getattr(client, "get_bet_by_reference_result", None)
+    try:
+        if lookup is not None:
+            return lookup(ref)
+        row = client.get_bet_by_reference_optional(ref)
+        return (0, row) if row is not None else (0, None)
+    except Exception as exc:
+        logger.warning(
+            "acceptance poll: GetBetByReference(%s) failed; will retry: %s", ref, exc
+        )
+        return (None, None)
+
+
+# F30 item 4: two concurrent polls for the same reference must not both walk the
+# account-wide lists. The first caller owns the poll; a second waits for it to
+# finish, then does its own (cheap) targeted check.
+_PENDING_REFERENCES: "set[str]" = set()
+_PENDING_LOCK = threading.Lock()
+
+
+def _acquire_reference_poll(ref: str) -> bool:
+    with _PENDING_LOCK:
+        if ref in _PENDING_REFERENCES:
+            return False
+        _PENDING_REFERENCES.add(ref)
+        return True
+
+
+def _release_reference_poll(ref: str) -> None:
+    with _PENDING_LOCK:
+        _PENDING_REFERENCES.discard(ref)
 
 
 def wait_for_bet_acceptance(
@@ -458,27 +507,77 @@ def wait_for_bet_acceptance(
     Poll AsianOdds until a submitted bet is accepted, rejected, or times out.
 
     Returns (outcome, bet_row). bet_row is populated for accepted/rejected outcomes.
+
+    F30 (plan §4.1): the old loop issued up to four account-wide bet-list
+    downloads per iteration -- ~72 large downloads for one unconfirmed bet at the
+    default 5s/90s. Now each iteration is a single targeted GetBetByReference,
+    and the running list is fetched at most twice for the whole poll: once to
+    learn which bets are running, and at most once more if a lookup reports the
+    bet still in transit. The list is deliberately *fresh* (uncached) here, and
+    the duplicate guard keeps using its own uncached read -- a stale list would
+    hide a just-placed bet (F31).
     """
     ref = (placement_reference or "").strip()
     if not ref:
         return "timeout", None
 
-    deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
+    max_wait = float(max_wait_seconds)
+    if max_wait <= 0.0:
+        # A zero or negative wait must not touch the network at all.
+        return "timeout", None
+
+    deadline = time.monotonic() + max_wait
     interval = max(1.0, float(poll_interval_seconds))
 
-    while time.monotonic() < deadline:
-        running_refs = {
-            str(b.get("BetPlacementReference") or "").strip()
-            for b in client.parse_running_bets(client.get_running_bets())
-        }
-        bet = client.find_bet_by_placement_reference(ref)
-        if bet:
-            in_running = ref in running_refs
-            outcome = _bet_row_acceptance(bet, in_running=in_running)
-            if outcome != "pending":
-                return outcome, bet
+    while not _acquire_reference_poll(ref):
+        time.sleep(0.1)
+    try:
+        running_rows: Optional[list] = None
+        rescans_left = 1
 
-        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+        def _find_running() -> Optional[Dict[str, Any]]:
+            for row in running_rows or []:
+                if str(row.get("BetPlacementReference") or "").strip() == ref:
+                    return row
+            return None
+
+        def _snapshot() -> None:
+            nonlocal running_rows
+            running_rows = list(client.parse_running_bets(client.get_running_bets()))
+
+        while time.monotonic() < deadline:
+            code, bet = _reference_lookup(client, ref)
+
+            if running_rows is None:
+                # One list fetch per poll session, taken lazily so a zero-wait
+                # poll never issues it (checked above).
+                _snapshot()
+
+            if bet is not None:
+                outcome = _bet_row_acceptance(
+                    bet, in_running=_find_running() is not None
+                )
+                if outcome != "pending":
+                    return outcome, bet
+            elif code == 0:
+                # Targeted lookup answered "not there". The running snapshot is
+                # the fallback; there is no per-iteration rescan (that was F30).
+                row = _find_running()
+                if row is not None:
+                    return "accepted", row
+
+            if code == -200 and rescans_left > 0:
+                # Still in transit: the bet exists but has not landed in a list
+                # yet. This is the one case worth a second (bounded) look.
+                rescans_left -= 1
+                _snapshot()
+                row = _find_running()
+                if row is not None:
+                    return "accepted", row
+
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+    finally:
+        _release_reference_poll(ref)
 
     return "timeout", None
 

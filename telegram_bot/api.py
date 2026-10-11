@@ -187,6 +187,13 @@ class AsianOddsClient:
         2: 20.0,  # Early
     }
 
+    # F30 (plan §4.1): the account-wide bet lists (GetRunningBets /
+    # GetNonRunningBets) are large. A short TTL lets one operation that walks
+    # both lists reuse a single download instead of paying for it twice. The
+    # guard against double-placement must NEVER read through this cache -- it
+    # needs the freshest list or a just-placed bet is invisible (F31).
+    _BETS_CACHE_TTL = 3.0
+
     # Login/Register are slow on the server side (measured 20-30s, occasionally
     # exceeding 30s) and occasionally fail transiently ("Login token error").
     _AUTH_MAX_ATTEMPTS = 3
@@ -247,6 +254,13 @@ class AsianOddsClient:
         self._last_feeds_call: Dict[int, float] = {}
         # Short-lived GetFeeds cache to avoid duplicate calls (resolver + enrich)
         self._feeds_cache: Dict[tuple, tuple[float, Dict[str, Any]]] = {}
+
+        # F30: short-lived cache for the account-wide bet lists. Own lock because
+        # the acceptance poll runs on a worker thread (asyncio.to_thread) while
+        # the main loop may touch the same client -- the feeds cache above is
+        # mutated from worker threads without one (that is F2's pattern).
+        self._bets_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._bets_cache_lock = threading.Lock()
     
     @property
     def is_authenticated(self) -> bool:
@@ -872,7 +886,12 @@ class AsianOddsClient:
         result = data.get("Result", {})
         if isinstance(result, dict) and result.get("PlacementData") is None and data.get("Code") != 0:
             raise Exception(f"Bet placement failed: {result}")
-        
+
+        # F30: a successful placement changes the account-wide bet lists, so any
+        # cached snapshot is now stale. Invalidate immediately rather than wait
+        # out the TTL.
+        self.invalidate_bets_cache()
+
         return data
     
     def get_market_count(
@@ -992,6 +1011,38 @@ class AsianOddsClient:
         self._update_activity()
         return data
 
+    # -- F30: short-lived account-wide bet-list cache ------------------------
+
+    def _cached_bets_list(self, key: str, fetch: Any) -> Dict[str, Any]:
+        """Return ``fetch()`` from cache when fresh, else fetch and store it."""
+        now = time.time()
+        with self._bets_cache_lock:
+            entry = self._bets_cache.get(key)
+            if entry is not None and (now - entry[0]) < self._BETS_CACHE_TTL:
+                return entry[1]
+        data = fetch()
+        with self._bets_cache_lock:
+            self._bets_cache[key] = (time.time(), data)
+        return data
+
+    def get_running_bets_cached(self) -> Dict[str, Any]:
+        """``get_running_bets`` served from a snapshot at most ``_BETS_CACHE_TTL`` old.
+
+        Deliberately separate from :meth:`get_running_bets`: the duplicate guard
+        (``is_duplicate_running_bet``) must always read the uncached list, because
+        a stale snapshot hides a bet that was just placed (F31).
+        """
+        return self._cached_bets_list("running", self.get_running_bets)
+
+    def get_non_running_bets_cached(self) -> Dict[str, Any]:
+        """``get_non_running_bets`` served from a short-lived snapshot (F30)."""
+        return self._cached_bets_list("non_running", self.get_non_running_bets)
+
+    def invalidate_bets_cache(self) -> None:
+        """Drop any cached bet lists (called after a successful PlaceBet)."""
+        with self._bets_cache_lock:
+            self._bets_cache.clear()
+    
     def get_non_running_bet_list(self) -> List[Dict[str, Any]]:
         """Parsed list from GetNonRunningBets."""
         return self.parse_running_bets(self.get_non_running_bets())
@@ -1082,8 +1133,18 @@ class AsianOddsClient:
         code, bet = self.get_bet_by_reference_result(reference)
         return bet if code == 0 else None
 
-    def find_bet_by_placement_reference(self, reference: str) -> Optional[Dict[str, Any]]:
-        """Search running and non-running bet lists for a BetPlacementReference."""
+    def find_bet_by_placement_reference(
+        self, reference: str, *, use_cache: bool = True
+    ) -> Optional[Dict[str, Any]]:
+        """Find a bet by its BetPlacementReference.
+
+        Prefers the targeted ``GetBetByReference``; only then walks the two
+        account-wide lists (F30). ``use_cache=True`` serves those list walks from
+        the short-lived snapshot so a caller that consults both lists -- or calls
+        this twice in quick succession -- pays for one download, not two. The
+        snapshot is never used by the duplicate guard, which calls the uncached
+        list methods directly.
+        """
         ref = (reference or "").strip()
         if not ref:
             return None
@@ -1092,7 +1153,12 @@ class AsianOddsClient:
         if bet:
             return bet
 
-        for fetch in (self.get_running_bets, self.get_non_running_bets):
+        if use_cache:
+            fetches = (self.get_running_bets_cached, self.get_non_running_bets_cached)
+        else:
+            fetches = (self.get_running_bets, self.get_non_running_bets)
+
+        for fetch in fetches:
             try:
                 payload = fetch()
             except Exception:
