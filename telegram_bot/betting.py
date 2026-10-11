@@ -361,24 +361,21 @@ def place_bet(client: AsianOddsClient, bet_info: Dict[str, Any]) -> Dict[str, An
 def extract_placement_reference(place_result: Dict[str, Any]) -> str:
     """Return BetPlacementReference from a PlaceBet response, if present.
 
-    SHAPE WARNING (new finding, Phase 1). This reads a FLAT
-    ``Result.BetPlacementReference``, but the sibling reader
-    ``is_bet_submitted_ao`` (:288) iterates a LIST at
-    ``Result.PlacementData`` and requires ``PlacedSuccessfully is True`` and
-    ``ReturnCode == 0``. Only one of those can match the real API.
+    F45. The response shape was contested: the sibling reader
+    ``is_bet_submitted_ao`` ITERATES a LIST at ``Result.PlacementData`` (requiring
+    ``PlacedSuccessfully is True`` and ``ReturnCode == 0``), while other readers
+    look for a FLAT ``Result.BetPlacementReference``. Only one can match the real
+    API. If the nested shape is the real one and this only read the flat key, it
+    would return "" for every placement, so ``_store_placement_reference`` would
+    never set ``_last_placement_reference`` and the timeout re-place refusal --
+    the one guard that fails CLOSED -- would be silently unreachable. That is a
+    double-bet path.
 
-    If the nested shape is the correct one, then this function returns "" for
-    every real placement, so ``_store_placement_reference`` never sets
-    ``_last_placement_reference``, so ``_last_attempt_already_placed`` returns
-    False at its ``if not ref`` guard -- silently disabling the timeout
-    re-place refusal at telegram_bot.py:1583-1590, which is the one place the
-    codebase correctly fails CLOSED. That would be a double-bet path.
-
-    NOT fixed here on purpose. Phase 1 ships no behavioral change, and guessing
-    the response shape without a captured payload risks breaking a function that
-    currently works. Resolution requires one real ``PlaceBet`` response, the same
-    evidence needed for investigation 0.3.1. Until then this function accepts
-    both shapes so neither reader silently loses the reference.
+    Until a captured response settles the shape, this accepts BOTH so neither
+    reader can silently lose the reference. That turns the failure mode into
+    "guard fires more often than necessary" rather than "guard never fires", and
+    is pinned by ``tests/test_placebet_shape.py``. ``api.py`` is the tie-breaker
+    that says ``PlacementData`` is real (it refuses a Result without it).
 
     See dry_run.synthetic_place_result, which populates both keys for the same
     reason.
@@ -402,12 +399,6 @@ def extract_placement_reference(place_result: Dict[str, Any]) -> str:
             if ref:
                 return ref
     return ""
-    if not place_result:
-        return ""
-    ao_result = place_result.get("Result") or {}
-    if not isinstance(ao_result, dict):
-        return ""
-    return str(ao_result.get("BetPlacementReference") or "").strip()
 
 
 def is_bet_submitted_ao(result: Optional[Dict[str, Any]]) -> bool:
