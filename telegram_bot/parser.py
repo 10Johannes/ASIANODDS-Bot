@@ -8,7 +8,7 @@ import difflib
 import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional, Tuple
-from .config import SPORT_ID_FALLBACKS
+from .config import DEFAULT_CONFIG, SPORT_ID_FALLBACKS
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +215,71 @@ def _safe_float(value: Any, *, allow_negative: bool = False) -> Optional[float]:
     if not allow_negative and number < 0:
         return None
     return number
+
+
+_STAKE_LIMIT_KEYS = ("base_stake", "min_stake", "max_stake", "min_unit", "max_unit")
+
+
+def _validated_stake_limits(
+    config: Dict[str, Any],
+) -> Optional[Tuple[float, float, float, float, float]]:
+    """Return ``(base, min, max, min_unit, max_unit)`` or ``None`` if unsafe.
+
+    F27 (plan section 7.2): ``parse_bet_message`` is a pure function taking a
+    config dict, and it used five *bare* ``config[...]`` subscripts, so any
+    caller passing a partial dict raised ``KeyError``. Missing keys now fall
+    back to ``DEFAULT_CONFIG``; a value that is not a finite number, or that
+    describes a nonsensical stake (non-positive base, ``min_stake > max_stake``,
+    ``max_unit < min_unit``, or a base above ``max_stake``), is a refusal with a
+    clear message rather than a silent ``0`` that would place a €0 bet.
+    """
+    limits: Dict[str, float] = {}
+    for key in _STAKE_LIMIT_KEYS:
+        raw = config.get(key, DEFAULT_CONFIG[key])
+        value = _safe_float(raw)
+        if value is None:
+            logger.error(
+                "invalid stake config %s=%r is not a finite non-negative number; "
+                "refusing to price a bet",
+                key,
+                raw,
+            )
+            return None
+        limits[key] = value
+
+    base_stake = limits["base_stake"]
+    min_stake = limits["min_stake"]
+    max_stake = limits["max_stake"]
+    min_unit = limits["min_unit"]
+    max_unit = limits["max_unit"]
+
+    if base_stake <= 0:
+        logger.error(
+            "base_stake must be > 0 (got %s); refusing to price a bet", base_stake
+        )
+        return None
+    if min_stake > max_stake:
+        logger.error(
+            "min_stake %s exceeds max_stake %s; refusing to price a bet",
+            min_stake,
+            max_stake,
+        )
+        return None
+    if max_unit < min_unit:
+        logger.error(
+            "max_unit %s is below min_unit %s; refusing to price a bet",
+            max_unit,
+            min_unit,
+        )
+        return None
+    if base_stake > max_stake:
+        logger.error(
+            "base_stake %s exceeds max_stake %s; refusing to price a bet",
+            base_stake,
+            max_stake,
+        )
+        return None
+    return base_stake, min_stake, max_stake, min_unit, max_unit
 
 def _extract_match_date(message_text: str) -> Optional[str]:
     """Return an ISO date (YYYY-MM-DD) for the match date mentioned in the tip, if any."""
@@ -1301,11 +1366,16 @@ def parse_bet_message(
     stake_override_source = str(config.get("_stake_overrides_source") or "").strip().lower()
     tipster_settings = config.get("tipster_settings", {}).get(tipster, {})
 
-    base_stake = config["base_stake"]
-    min_stake = config["min_stake"]
-    max_stake = config["max_stake"]
-    min_unit = config["min_unit"]
-    max_unit = config["max_unit"]
+    limits = _validated_stake_limits(config)
+    if limits is None:
+        _record_skip(
+            skip_detail,
+            skip_reason="INVALID_STAKE_CONFIG",
+            reason="stake configuration is missing or unsafe",
+            site="parse_bet_message:stake_config",
+        )
+        return None
+    base_stake, min_stake, max_stake, min_unit, max_unit = limits
 
     if stake_override_source != "channel":
         base_stake = tipster_settings.get("base_stake", base_stake)
