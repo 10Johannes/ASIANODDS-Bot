@@ -189,6 +189,11 @@ def build_place_bet_payload(bet_info: Dict[str, Any]) -> Dict[str, Any]:
     # quiet handicap, which would bet a different market than the tip named.
     game_type = bet_info.get("gameType") or derive_game_type(bet_info.get("market_type"))
     if game_type not in ("H", "O", "X"):
+        # F18/F25: log the exception text through the logger (traceback supplied
+        # by logger.exception at the catch site) instead of printing it.
+        logger.error(
+            "unrecognised market_type %r; refusing to place", bet_info.get("market_type")
+        )
         raise UnresolvedMarketError(
             f"unrecognised market_type {bet_info.get('market_type')!r}"
         )
@@ -356,9 +361,10 @@ def place_bet(client: AsianOddsClient, bet_info: Dict[str, Any]) -> Dict[str, An
             pass
         return result
     except Exception as e:
-        # Log the payload and error for debugging
-        print(f"Bet placement error - Payload: {json.dumps(payload, indent=2)}")
-        print(f"Bet placement error - Error: {e}")
+        # Log the payload and error for debugging (F25: through the logger, so
+        # the traceback and payload reach the rotating log / console, not stdout).
+        logger.error("Bet placement error - Payload: %s", json.dumps(payload, indent=2))
+        logger.exception("Bet placement error - Error: %s", e)
         raise
 
 
@@ -602,6 +608,10 @@ def get_placement_info(client: AsianOddsClient, bet_info: Dict[str, Any]) -> Dic
     # and build_place_bet_payload).
     game_type = bet_info.get("gameType") or derive_game_type(bet_info.get("market_type"))
     if game_type not in ("H", "O", "X"):
+        # F18/F25: log the exception text rather than printing it.
+        logger.error(
+            "unrecognised market_type %r; refusing to place", bet_info.get("market_type")
+        )
         raise UnresolvedMarketError(
             f"unrecognised market_type {bet_info.get('market_type')!r}"
         )

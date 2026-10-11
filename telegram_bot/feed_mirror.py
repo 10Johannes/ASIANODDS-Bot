@@ -1,10 +1,13 @@
 from __future__ import annotations
 import asyncio
+import logging
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .api import AsianOddsClient
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # AsianOdds GetFeeds is a delta/cursor API: each response contains only the
@@ -151,7 +154,7 @@ async def run_feed_maintenance(
                 if interval <= 0:
                     interval = DEFAULT_INTERVAL_SECONDS
             except Exception as exc:
-                print(f"⚠️ Feed mirror config reload failed: {exc}")
+                logger.warning("Feed mirror config reload failed: %s", exc)
         sports = sports or DEFAULT_SPORTS
         market_types = market_types or DEFAULT_MARKET_TYPES
 
@@ -165,11 +168,11 @@ async def run_feed_maintenance(
                         )
                         merge_feeds(int(st), int(mkt), feeds_data)
                     except Exception as exc:
-                        print(f"⚠️ Feed mirror poll failed (sport {st}, market {mkt}): {exc}")
+                        logger.warning("Feed mirror poll failed (sport %s, market %s): %s", st, mkt, exc)
             try:
                 cleanup()
             except Exception:
                 pass
         except Exception as exc:
-            print(f"⚠️ Feed mirror maintenance error: {exc}")
+            logger.warning("Feed mirror maintenance error: %s", exc)
         await asyncio.sleep(interval)

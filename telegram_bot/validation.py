@@ -130,7 +130,7 @@ async def enrich_from_odds(client: AsianOddsClient, bet_info: Dict[str, Any]) ->
             feed_mirror.merge_feeds(sport_id, market_type_id, feeds_data)
         except Exception as exc:
             if "429" in str(exc) and bet_info.get("handicap") and bet_info.get("odds"):
-                print(f"⚠️ GetFeeds rate-limited; using parsed tip line/odds: {exc}")
+                logger.warning("GetFeeds rate-limited; using parsed tip line/odds: %s", exc)
                 return True
             raise
         
@@ -242,7 +242,7 @@ async def enrich_from_odds(client: AsianOddsClient, bet_info: Dict[str, Any]) ->
         return True
         
     except Exception as e:
-        print(f"Error enriching from odds: {e}")
+        logger.exception("Error enriching from odds: %s", e)
         return False
 
 

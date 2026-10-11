@@ -457,26 +457,34 @@ class TestCoroutineCallDiscipline:
     def test_dry_run_banner_reaches_the_operator_on_both_paths(self) -> None:
         """The banner is a safety announcement, so it must survive supervision.
 
-        ``run()`` prints it before the client connects, which is invisible if the
-        bot runs under a supervisor or service manager. ``send_startup_help()``
-        awaits it into the channel log, which does not fire at all if startup
-        fails first. Both are needed; either alone can lose the only record of
-        which mode the bot booted in.
+        ``run()`` announces it before the client connects (F25: via the module
+        logger's stream handler, previously a bare ``print()``), which is
+        invisible if the bot runs under a supervisor or service manager unless
+        ``log_to_file`` is on. ``send_startup_help()`` awaits it into the channel
+        log, which does not fire at all if startup fails first. Both are needed;
+        either alone can lose the only record of which mode the bot booted in.
         """
         src = SOURCE.read_text(encoding="utf-8")
         tree = ast.parse(src)
         parents = _parent_map(tree)
 
-        printed = False
+        announced_pre_loop = False
         awaited = False
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id == "print" and "DRY RUN active" in ast.dump(node):
-                    printed = True
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id == "log_message" and "DRY RUN active" in ast.dump(node):
-                    if isinstance(parents.get(node), ast.Await):
-                        awaited = True
+            if not isinstance(node, ast.Call):
+                continue
+            if "DRY RUN active" not in ast.dump(node):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "print":
+                announced_pre_loop = True
+            elif isinstance(func, ast.Attribute) and func.attr == "warning":
+                # F25: the pre-loop banner moved from print() to logger.warning;
+                # setup_logging routes it to the console and the rotating log.
+                announced_pre_loop = True
+            elif isinstance(func, ast.Name) and func.id == "log_message":
+                if isinstance(parents.get(node), ast.Await):
+                    awaited = True
 
-        assert printed, "no startup print() announces dry-run mode"
+        assert announced_pre_loop, "no pre-loop log/print announces dry-run mode"
         assert awaited, "no awaited log_message announces dry-run mode to the channel"

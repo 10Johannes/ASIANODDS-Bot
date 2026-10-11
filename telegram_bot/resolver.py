@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import logging
 import re
 import time
 import unicodedata
@@ -15,6 +16,8 @@ from .betting import (
     derive_odds_name,
 )
 from . import feed_mirror
+
+logger = logging.getLogger(__name__)
 
 
 def _strip_accents(s: Optional[str]) -> str:
@@ -940,7 +943,7 @@ async def resolve_event_and_line(
                     )
                 except Exception as e:
                     if not silent:
-                        print(f"⚠️ Error fetching feeds for market type {mkt_type}: {e}")
+                        logger.warning("Error fetching feeds for market type %s: %s", mkt_type, e)
                     continue
 
                 feed_mirror.merge_feeds(sport_id, mkt_type, feeds_data)

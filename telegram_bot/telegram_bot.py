@@ -747,7 +747,7 @@ def _update_env_file(key: str, value: str) -> bool:
         
         return True
     except Exception as e:
-        print(f"Error updating .env file: {e}")
+        logger.error("Error updating .env file: %s", e)
         return False
 
 
@@ -2815,14 +2815,15 @@ def run() -> None:
     # existing markers.
     suppress_state_writes(dry_run_enabled(cfg))
     if dry_run_enabled(cfg):
-        # print(), not log_message(): the Telegram sink is not connected yet
+        # logger, not log_message(): the Telegram sink is not connected yet
         # this early, and log_message is a coroutine -- calling it bare from a
         # sync function would build a never-awaited coroutine, so the banner
         # would never be delivered and the only symptom would be a RuntimeWarning
-        # that scrolled past before anyone read it. print() is the established
-        # pre-loop pattern here (see the startup balance check below). The same
-        # banner is awaited inside send_startup_help() once the sink is live.
-        print("ðŸ§ª DRY RUN active â€” PlaceBet is stubbed and no bet markers are written.")
+        # that scrolled past before anyone read it. The logger (the stream
+        # handler installed by setup_logging) is the established pre-loop
+        # channel here (see the startup balance check below). The same banner is
+        # awaited inside send_startup_help() once the sink is live.
+        logger.warning("DRY RUN active - PlaceBet is stubbed and no bet markers are written.")
 
     # M3: event-loop stall monitor (plan Â§1.3). Started before any blocking work
     # so the startup path's own stalls are measured rather than assumed absent.
@@ -2853,24 +2854,25 @@ def run() -> None:
         currency = summary["currency"]
         bal_label = f"{available} {currency}".strip() if currency else str(available)
         if available < float(cfg.get("min_stake", 0.0)):
-            print(f"âš ï¸ Available credit {bal_label} is below min_stake {cfg.get('min_stake')}.")
+            logger.warning("Available credit %s is below min_stake %s.", bal_label, cfg.get("min_stake"))
         else:
-            print(f"ðŸ’° Available credit: {bal_label}, Outstanding: {outstanding}.")
+            logger.info("Available credit: %s, Outstanding: %s.", bal_label, outstanding)
     except Exception as e:
         err = str(e)
-        print(f"âš ï¸ Failed to fetch balance at startup: {err}")
+        logger.error("Failed to fetch balance at startup: %s", err)
         if "Invalid userid or password" in err:
-            print(
-                "   â†’ Check ASIANODDS_USERNAME and ASIANODDS_PASSWORD in .env.\n"
-                "   â†’ Use your plain AsianOdds API password (not an MD5 hash).\n"
-                "   â†’ API credentials are not the same as the website login â€” "
+            logger.error(
+                "   -> Check ASIANODDS_USERNAME and ASIANODDS_PASSWORD in .env.\n"
+                "   -> Use your plain AsianOdds API password (not an MD5 hash).\n"
+                "   -> API credentials are not the same as the website login - "
                 "ask AsianOdds support for API access if needed."
             )
         elif "DNS lookup failed" in err or "getaddrinfo failed" in err:
-            print(
-                "   â†’ Your PC could not resolve webapi.asianodds88.com.\n"
-                "   â†’ Check internet, restart router, run: ipconfig /flushdns\n"
-                "   â†’ Try Google DNS (8.8.8.8) or Cloudflare DNS (1.1.1.1) in Windows network settings."
+            logger.error(
+                "   -> Your PC could not resolve webapi.asianodds88.com.\n"
+                "   -> Check internet, restart router, run: ipconfig /flushdns\n"
+                "   -> Try Google DNS (8.8.8.8) or Cloudflare DNS (1.1.1.1) "
+                "in Windows network settings."
             )
 
     client = TelegramClient("session_asianodds", env.telegram.api_id, env.telegram.api_hash)
@@ -2879,7 +2881,7 @@ def run() -> None:
         try:
             peer, err = _require_peer("TELEGRAM_CHANNEL", env.telegram.channel)
             if peer is None:
-                print(err or "âš ï¸ TELEGRAM_CHANNEL invalid; cannot send log message.")
+                logger.warning("%s", err or "TELEGRAM_CHANNEL invalid; cannot send log message.")
                 return
             await client.send_message(peer, message)
         except Exception:
@@ -4368,7 +4370,7 @@ def run() -> None:
         if any_processed:
             await log_message("âœ… Catch-up completed for missed messages")
 
-    print("AsianOdds bot started, waiting for messages...")
+    logger.info("AsianOdds bot started, waiting for messages...")
     client.start()
 
     # Keep the feed mirror warm: AsianOdds GetFeeds is a delta/cursor API, so a
@@ -4390,9 +4392,9 @@ def run() -> None:
                 config_loader=load_config,
             )
         )
-        print(f"â–¶ï¸  Feed mirror started (sports={tuple(mirror_sports)}, markets={tuple(mirror_markets)}, interval={mirror_interval}s)")
+        logger.info("Feed mirror started (sports=%s, markets=%s, interval=%ss)", tuple(mirror_sports), tuple(mirror_markets), mirror_interval)
     except Exception as exc:
-        print(f"âš ï¸ Could not start feed mirror: {exc}")
+        logger.error("Could not start feed mirror: %s", exc)
 
     async def send_startup_help():
         # Hydrate per-channel alias keys so channel_settings/channel_forwarding work for forwarded messages too
@@ -4422,7 +4424,7 @@ def run() -> None:
 
         await catch_up_if_needed()
         # The dry-run banner is announced here as well as at the top of run():
-        # that print() cannot reach the operator if the bot is supervised (the
+        # that top-of-run warning cannot reach the operator if the bot is supervised (the
         # banner is then the only record of which mode it booted in), and it does
         # not fire at all if startup fails before the client connects.
         if dry_run_enabled(cfg):
@@ -4454,7 +4456,7 @@ def run() -> None:
     try:
         client.loop.run_until_complete(recover_pending_placements(client_api, cfg))
     except Exception as exc:
-        print(f"[!] Pending-placement recovery failed: {exc}")
+        logger.error("[!] Pending-placement recovery failed: %s", exc)
     client.run_until_disconnected()
 
     # Stop the stall monitor (M3) and the feed mirror poller cleanly, so neither

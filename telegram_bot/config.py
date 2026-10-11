@@ -135,6 +135,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # so raising the stake floor silently changed the reserve too. Default 0.0
     # disables the reserve check (behaviour-preserving until an operator opts in).
     "min_remaining_balance": 0.0,
+    # F25 (plan section 7.2): structured logging. ``log_to_file`` is off by
+    # default, preserving the current terminal-only behaviour; when enabled the
+    # bot also writes a size-rotating log (5 MB x 3) to ``log_file`` (empty =>
+    # the package default, ``bot2bet.log``).
+    "log_to_file": False,
+    "log_file": "",
     # Tipster-specific settings
     "tipster_settings": {
         "default": {
@@ -358,6 +364,15 @@ def load_config() -> Dict[str, Any]:
     if mrb < 0:
         mrb = 0.0
     merged["min_remaining_balance"] = mrb
+
+    # F25: structured logging knobs. ``log_to_file`` off by default (terminal
+    # stream only, preserving pre-F25 behaviour); ``log_file`` empty means the
+    # package default (bot2bet.log) is used.
+    merged["log_to_file"] = _coerce_bool(
+        merged.get("log_to_file", DEFAULT_CONFIG["log_to_file"]),
+        DEFAULT_CONFIG["log_to_file"],
+    )
+    merged["log_file"] = str(merged.get("log_file") or "")
 
     # Fail closed when the file could not be trusted (F43).
     #
