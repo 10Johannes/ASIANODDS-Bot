@@ -1,4 +1,5 @@
 from __future__ import annotations
+import math
 import re
 import json
 import uuid
@@ -178,6 +179,42 @@ def _record_skip(
         site=site,
         **extra,
     )
+
+
+def _safe_float(value: Any, *, allow_negative: bool = False) -> Optional[float]:
+    """Parse a decimal number; return ``None`` for anything unusable.
+
+    F17 (plan section 7.3): ``float()`` accepts ``'nan'``, ``'inf'`` and
+    ``'1e400'`` (which overflows to inf). All three silently defeat every
+    downstream comparison -- ``nan < tip - tolerance`` is False, so the
+    odds-tolerance guard passes and the bet is placed -- so they are rejected
+    here. It also raises on locale-formatted or partially-matched input; this
+    helper returns ``None`` instead, so a malformed tip is a refusal rather than
+    a dropped message (neither production caller of ``_process_bet_text`` wraps
+    it in a try/except).
+
+    A negative value is rejected by default -- odds and stakes are
+    non-negative -- and accepted only where a handicap is expected
+    (``allow_negative=True``). ``'1e2'`` is accepted and pinned as 100.0 by
+    ``tests/test_numeric_parsing.py``.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip().replace(",", ".")
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if math.isnan(number) or math.isinf(number):
+        return None
+    if not allow_negative and number < 0:
+        return None
+    return number
 
 def _extract_match_date(message_text: str) -> Optional[str]:
     """Return an ISO date (YYYY-MM-DD) for the match date mentioned in the tip, if any."""
@@ -1239,8 +1276,24 @@ def parse_bet_message(
     # for logging/display; matching in resolver normalizes by stripping parentheses.
     selection_clean = re.sub(r"\(.*?\)", "", selection_raw).strip()
 
-    odds = float(odds_raw.replace(",", "."))
-    stake_units = float(stake_units_raw.replace(",", "."))
+    # F17 (plan section 7.3): odds/stake go through the finite-only helper.
+    # float() happily consumes 'nan'/'inf'/'1e400' (inf), and nan then defeats
+    # every downstream comparison (nan < x is False, so the odds-tolerance guard
+    # passes). A value the helper rejects is a structured refusal, never a raise:
+    # neither production caller of _process_bet_text wraps it in a try/except,
+    # so a ValueError here would drop the message and could stall catch-up.
+    odds = _safe_float(odds_raw)
+    stake_units = _safe_float(stake_units_raw)
+    if odds is None or stake_units is None:
+        _record_skip(
+            skip_detail,
+            skip_reason="UNPARSEABLE_NUMBER",
+            reason="odds/stake is not a finite non-negative number",
+            site="parse_bet_message:odds_stake",
+            odds_raw=odds_raw,
+            stake_units_raw=stake_units_raw,
+        )
+        return None
     
     # ---- Get Tipster-Specific Settings ----
     # IMPORTANT: channel overrides must take precedence over tipster settings.
@@ -1273,7 +1326,20 @@ def parse_bet_message(
             pass
     
     stake_eur = base_stake * stake_units
-    handicap = float(handicap_raw.replace(",", ".")) if handicap_raw else None
+    handicap = None
+    if handicap_raw:
+        # Handicaps are legitimately negative (e.g. "-1.5 sets"), so sign is
+        # allowed here even though odds/stake reject it.
+        handicap = _safe_float(handicap_raw, allow_negative=True)
+        if handicap is None:
+            _record_skip(
+                skip_detail,
+                skip_reason="UNPARSEABLE_NUMBER",
+                reason="handicap is not a finite number",
+                site="parse_bet_message:handicap",
+                handicap_raw=handicap_raw,
+            )
+            return None
 
     # ---- Handle Stake Limits ----
     if stake_units < min_unit:
