@@ -631,10 +631,13 @@ from .state import (
     set_last_id,
     has_bet_for_message,
     mark_bet_for_message,
+    unmark_bet_for_message,
     has_bet_signature,
     mark_bet_signature,
+    unmark_bet_signature,
     record_placement_outcome,
     suppress_state_writes,
+    flush_state,
 )
 from .dry_run import (
     DecisionRecord,
@@ -807,7 +810,7 @@ async def enqueue_bet_placement(
         )
         return
 
-    await _placement_queue.enqueue(
+    accepted = await _placement_queue.enqueue(
         PlacementJob(
             client_api=client_api,
             resolved=resolved,
@@ -817,6 +820,12 @@ async def enqueue_bet_placement(
             original_message=original_message,
         )
     )
+    if not accepted:
+        # F3 (plan section 5.4): a full queue is a rejection, not a silent drop.
+        # The pre-mark above exists to stop a duplicate copy of this tip being
+        # processed while it is queued; since it was never queued, undo it so
+        # catch-up can legitimately replay the tip.
+        _unmark_bet_processed(resolved, chat, message_id)
 
 
 async def forward_bet_info(
@@ -1646,6 +1655,26 @@ def _mark_bet_processed(resolved: Dict[str, Any], chat: Optional[str], message_i
     try:
         if resolved.get("bet_signature"):
             mark_bet_signature(resolved["bet_signature"])
+    except Exception:
+        pass
+
+
+def _unmark_bet_processed(resolved: Dict[str, Any], chat: Optional[str], message_id: Optional[int]) -> None:
+    """Undo :func:`_mark_bet_processed` (F3: a rejected enqueue must be replayable).
+
+    The ingress markers are written *before* the queue accepts the job so a
+    duplicate copy of the same tip cannot be processed concurrently. When the
+    queue rejects the job (it is full) the bet was never placed, so those markers
+    must come back off or the tip is lost for good.
+    """
+    if chat is not None and message_id is not None:
+        try:
+            unmark_bet_for_message(chat, int(message_id))
+        except Exception:
+            pass
+    try:
+        if resolved.get("bet_signature"):
+            unmark_bet_signature(resolved["bet_signature"])
     except Exception:
         pass
 
@@ -4293,6 +4322,14 @@ def run() -> None:
             )
         except Exception:
             pass
+
+    # Order 22 (F2): state writes are coalesced behind a debounce; persist any
+    # pending markers now so a supervisor restart does not replay tips that were
+    # already handled.
+    try:
+        flush_state()
+    except Exception:
+        logger.exception("state: could not flush pending markers at shutdown")
 
 
 # Telegram hard limit is 4096; keep chunks smaller for markdown overhead.

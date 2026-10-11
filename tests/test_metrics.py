@@ -311,9 +311,15 @@ class TestStateWriteCounting:
         from telegram_bot import state as state_mod
 
         state_mod.suppress_state_writes(False)
+        # Drain any pending debounced write from an earlier test, or it would
+        # inflate this test's count.
+        state_mod.flush_state()
+        metrics.reset()
         state_mod.mark_bet_signature("a")
         state_mod.mark_bet_signature("b")
-        assert metrics.state_write_count() == 2
+        state_mod.flush_state()
+        # M10: writes are coalesced, so two rapid markers are one fsync.
+        assert metrics.state_write_count() == 1
 
     def test_suppressed_writes_are_not_counted(self) -> None:
         """In dry-run no file is written, so counting a write would misreport."""
@@ -322,6 +328,7 @@ class TestStateWriteCounting:
         state_mod.suppress_state_writes(True)
         try:
             state_mod.mark_bet_signature("a")
+            state_mod.flush_state()
             assert metrics.state_write_count() == 0
         finally:
             state_mod.suppress_state_writes(False)
@@ -332,6 +339,7 @@ class TestStateWriteCounting:
         from telegram_bot import state as state_mod
 
         state_mod.set_last_id("@c", 5)
+        state_mod.flush_state()
         assert metrics.state_write_count() == 1
 
 
@@ -363,8 +371,9 @@ class TestRecordersAreInert:
         original = metrics._metrics
         metrics._metrics = Exploding()  # type: ignore[assignment]
         try:
-            # Would raise out of _write_state if not wrapped.
+            # Would raise out of _write_state (via the flush) if not wrapped.
             state_mod.set_last_id("@c", 1)
+            state_mod.flush_state()
             assert state_mod.get_last_id("@c") == 1
         finally:
             metrics._metrics = original

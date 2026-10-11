@@ -169,12 +169,14 @@ class TestNoStateMarkers:
 
     def test_suppression_leaves_state_file_untouched(self, isolated_state) -> None:
         state_mod.set_last_id("@chan", 100)
+        state_mod.flush_state()  # coalesced write must be on disk before snapshot
         before = isolated_state.read_text()
 
         state_mod.suppress_state_writes(True)
         state_mod.mark_bet_for_message("@chan", 1)
         state_mod.mark_bet_signature("s")
         state_mod.set_last_id("@chan", 999)
+        state_mod.flush_state()  # no-op under suppression; file unchanged
 
         assert isolated_state.read_text() == before
 

@@ -77,7 +77,13 @@ class BetPlacementQueue:
     def maintenance_paused(self) -> bool:
         return self._maintenance_paused
 
-    async def enqueue(self, job: PlacementJob) -> None:
+    async def enqueue(self, job: PlacementJob) -> bool:
+        """Queue *job*; return ``False`` if it was rejected.
+
+        A full queue is a **rejection**, not a silent drop (F3, plan section
+        5.4): the caller uses the return value to un-mark the tip so catch-up
+        can replay it. The operator alert is still emitted.
+        """
         # Lazily start the worker pool on first use (ensures a running event loop exists).
         if not self._started:
             self._started = True
@@ -96,14 +102,16 @@ class BetPlacementQueue:
         max_size = int(cfg.get("bet_queue_max_size", 30))
         if self.size >= max_size:
             await self._log_fn(
-                "⚠️ Bet queue is full; this tip was not queued. Try again later or increase bet_queue_max_size."
+                "⚠️ Bet queue is full; this tip was rejected and left unmarked, "
+                "so it will be retried. Increase bet_queue_max_size to queue more."
             )
-            return
+            return False
 
         position = self.size + 1
         await self._ensure_queue().put(job)
         if position > 1:
             await self._log_fn(f"📥 Bet queued (position {position})…")
+        return True
 
     async def _run_worker(self, worker_id: int) -> None:
         queue = self._ensure_queue()

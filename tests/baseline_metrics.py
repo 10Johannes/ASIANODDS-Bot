@@ -191,16 +191,23 @@ def measure_state_write_rate() -> Dict[str, Any]:
     try:
         for i in range(10):
             state_mod.mark_bet_signature(f"probe-signature-{i}")
+        # Writes are coalesced behind a short debounce (order 22 / F2); the
+        # physical write happens on flush, so that is where M10 is counted.
+        state_mod.flush_state()
     finally:
         state_mod._write_state = original
+        try:
+            state_mod.flush_state()
+        except Exception:
+            pass
 
     return {
         "M10_state_writes_for_10_marks": len(calls),
         "M10_target": "1 (coalesced), not 10",
         "note": (
-            "If this is >1 per logical mutation the state file is rewritten "
-            "redundantly; F7 re-reads config per message, and this is the "
-            "write-side twin of that problem."
+            "Mutations are coalesced behind a debounced flush (order 22), so 10 "
+            "rapid marks should produce 1 fsync. F7 re-reads config per message, "
+            "and this is the write-side twin of that problem."
         ),
     }
 

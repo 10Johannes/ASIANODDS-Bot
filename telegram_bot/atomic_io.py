@@ -174,7 +174,10 @@ def read_json_or(
     except FileNotFoundError:
         # Not a fault: a fresh install has no config yet.
         return {} if fallback is None else dict(fallback)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
+        # UnicodeError covers a file that is not valid UTF-8 (a torn write or a
+        # foreign encoding). It is "nothing trustworthy", not a successful read,
+        # and it must not escape as an exception into the caller.
         return _give_up(f"cannot read {target}: {exc}")
 
     try:
