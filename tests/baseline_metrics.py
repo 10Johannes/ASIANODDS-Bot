@@ -12,7 +12,8 @@ exits 0 unless it cannot run at all.
 
 Metrics captured:
   M1  HTTP requests per bet lifecycle (target <= 20 after F30)
-  M2  Response bytes per bet lifecycle
+  M2  Response bytes per bet lifecycle (target: down >= 90% after F30)
+  M3  Max event-loop stall while a feed fetch runs (target < 50 ms after F1)
   M10 state.json write rate
   M11 parser throughput
 
@@ -23,10 +24,14 @@ corpus (Phase 2), so they are recorded as null rather than guessed:
   M8     tips lost per 1k            -- needs fault injection in a real run
   M9     placement p50/p95 latency    -- needs a real placement
   M12    bets/day                     -- needs 30 days of production logs
-  M13-M23 introduced by later phases
+  M20/M21/M22 -- captured by their own order's failing-first test (§4.3/§5.1),
+                 where M20/M22 are defined inline as untracked-task-count and
+                 tips-lost-at-shutdown (the master table's wording differs; the
+                 inline definitions govern -- see the plan's §11 notes)
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -62,7 +67,10 @@ def measure_request_amplification() -> Dict[str, Any]:
     """M1/M2: requests and bytes for one bet lifecycle.
 
     Reconstructs the F30 shape -- ``find_bet_by_placement_reference`` walking
-    running + non-running lists -- and counts what it costs.
+    running + non-running lists -- and counts what it costs. M2 is summed from
+    ``FakeSession.total_bytes`` (``len`` of each response body); the routed lists
+    are empty, so the absolute byte count is a floor, but the *ratio*
+    before/after F30 is exactly what the ">= 90%" target measures.
     """
     client = _authed_client()
     empty_list = FakeResponse({"Code": 0, "Data": []})
@@ -72,6 +80,7 @@ def measure_request_amplification() -> Dict[str, Any]:
     client.session.route("GetNonRunningBets", empty_list)
 
     calls_before = client.session.call_count
+    bytes_before = client.session.total_bytes
 
     # One poll iteration of wait_for_bet_acceptance's lookup, unconfirmed.
     running = {
@@ -81,7 +90,7 @@ def measure_request_amplification() -> Dict[str, Any]:
     bet = client.find_bet_by_placement_reference("BPR-UNCONFIRMED")
 
     per_iteration = client.session.call_count - calls_before
-    bytes_total = sum(len(c.get("text", "")) for c in [])  # placeholder, see below
+    per_iteration_bytes = client.session.total_bytes - bytes_before
 
     # 18 iterations is the default poll geometry: 90s max wait / 5s interval.
     iterations = 18
@@ -89,6 +98,9 @@ def measure_request_amplification() -> Dict[str, Any]:
         "M1_requests_per_unconfirmed_bet": per_iteration * iterations,
         "M1_per_poll_iteration": per_iteration,
         "M1_target_after_F30": "<= 20",
+        "M2_bytes_per_unconfirmed_bet": per_iteration_bytes * iterations,
+        "M2_per_poll_iteration": per_iteration_bytes,
+        "M2_target_after_F30": "down >= 90%",
         "iterations": iterations,
         "bet_found": bet is not None,
         "running_refs_seen": len(running),
@@ -97,9 +109,71 @@ def measure_request_amplification() -> Dict[str, Any]:
             "(18 iterations x 4 fetches). Measured per_iteration below confirms "
             "or refutes that arithmetic against the real code."
         ),
-        "M2_response_bytes_note": (
-            "Byte accounting is attached to FakeResponse.content in Phase 1 "
-            "instrumentation; not yet measured here."
+    }
+
+
+def measure_event_loop_stall() -> Dict[str, Any]:
+    """M3: max event-loop stall while a synchronous feed fetch runs inline.
+
+    Reproduces F1 on the current code: ``get_feeds`` is ``async def`` but does
+    blocking ``requests`` I/O inline, so the loop is unavailable for the whole
+    fetch. A 10 ms ticker measures how long the loop goes unserviced. ``valid``
+    guards the guard: if the stall is not reproduced the probe measured nothing
+    (a mistyped route would otherwise report a beautiful 0 ms).
+    """
+    blocking_seconds = 0.4
+
+    def _slow_response(method: str, url: str, kwargs: Dict[str, Any]) -> FakeResponse:
+        # Stand in for the real network latency the inline call blocks on.
+        time.sleep(blocking_seconds)
+        return FakeResponse({"Result": {"Feeds": []}})
+
+    client = _authed_client()
+    client.session.route("GetFeeds", _slow_response)
+
+    async def _run() -> Dict[str, float]:
+        ticks = 0
+        max_gap = 0.0
+        last = time.perf_counter()
+        running = True
+
+        async def ticker() -> None:
+            nonlocal ticks, max_gap, last
+            while running:
+                await asyncio.sleep(0.01)
+                now = time.perf_counter()
+                max_gap = max(max_gap, now - last)
+                last = now
+                ticks += 1
+
+        task = asyncio.create_task(ticker())
+        # Let the ticker establish a baseline cadence *before* the blocking call.
+        await asyncio.sleep(0.05)
+        await client.get_feeds(sports_type=1)
+        # The sync block froze the loop; the next tick exposes the gap it caused.
+        await asyncio.sleep(0.05)
+        running = False
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return {"ticks": float(ticks), "max_gap_ms": max_gap * 1000.0}
+
+    measured = asyncio.run(_run())
+    stall_ms = round(measured["max_gap_ms"], 1)
+    return {
+        "M3_max_loop_stall_ms": stall_ms,
+        "M3_ticks_total": int(measured["ticks"]),
+        "M3_blocking_seconds": blocking_seconds,
+        "M3_target_after_F1": "< 50 ms",
+        "M3_valid": stall_ms > 100.0,
+        "note": (
+            "Current code blocks the loop for the whole fetch, so a 10 ms ticker "
+            "cannot advance while it runs and max_gap_ms ~= the injected block. "
+            "After F1 (asyncio.to_thread) the ticker keeps ticking and max_gap "
+            "drops below 50 ms. valid=false means the stall was not reproduced "
+            "and the probe measured nothing."
         ),
     }
 
@@ -178,10 +252,11 @@ def measure_parser_throughput() -> Dict[str, Any]:
 def main() -> int:
     results: Dict[str, Any] = {
         "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "base_commit": "e6df4b3",
+        "base_commit": "ede37fb",
         "python": sys.version.split()[0],
         "metrics": {
             "request_amplification": measure_request_amplification(),
+            "event_loop_stall": measure_event_loop_stall(),
             "state_write_rate": measure_state_write_rate(),
             "parser_throughput": measure_parser_throughput(),
         },
@@ -191,7 +266,8 @@ def main() -> int:
             "M8": "needs fault injection against a real run",
             "M9": "needs a real placement",
             "M12": "needs 30 days of production logs",
-            "M13_M23": "introduced by later phases",
+            "M20_M22": "captured by their order's failing-first test (§4.3); defined inline as untracked tasks / tips lost at shutdown",
+            "M21": "captured by its order's failing-first test (§5.1)",
         },
     }
 

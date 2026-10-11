@@ -99,6 +99,27 @@ class TestFakeSessionMetrics:
         session.request("post", "https://api/x")
         assert session.calls[0]["method"] == "POST"
 
+    def test_total_bytes_sums_response_content(self) -> None:
+        """M2 depends on this. An earlier version never stamped
+        ``_response_bytes`` onto the call record, so ``total_bytes`` silently
+        returned 0 for every session — which would have made the F30 "M2 down
+        ≥90%" target unfalsifiable."""
+        resp = FakeResponse({"Result": {"x": 1}})
+        session = FakeSession().route("GetBets", resp)
+        assert session.total_bytes == 0
+        session.get("https://api/GetBets")
+        assert session.total_bytes == len(resp.content)
+        assert session.total_bytes > 0
+
+    def test_call_is_recorded_even_when_route_raises(self) -> None:
+        """M1 must never under-report: the request *was* made even if the fake
+        had no response queued for it."""
+        session = FakeSession().route("Poll", [])
+        with pytest.raises(AssertionError):
+            session.get("https://api/Poll")
+        assert session.call_count == 1
+        assert session.total_bytes == 0
+
 
 class TestFakeTransport:
     def test_missing_stub_raises_attribute_error(self) -> None:

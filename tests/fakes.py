@@ -105,18 +105,36 @@ class FakeSession:
         return self
 
     def request(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
-        self.calls.append({"method": method.upper(), "url": url, "kwargs": kwargs})
+        # The call is recorded *before* route resolution so that M1 (request
+        # counting) never under-reports, even when a route raises. The response
+        # bytes are stamped onto the same record afterwards so ``total_bytes``
+        # (M2) is real: an earlier version left ``_response_bytes`` unset, so
+        # ``total_bytes`` silently returned 0 for every session and the M2
+        # baseline was unmeasurable.
+        record: Dict[str, Any] = {
+            "method": method.upper(),
+            "url": url,
+            "kwargs": kwargs,
+            "_response_bytes": b"",
+        }
+        self.calls.append(record)
         full = f"{method.upper()} {url}"
-        for key, response in self._routes:
+        response: Any = None
+        for key, routed in self._routes:
             if key == full or key in url:
-                if isinstance(response, list):
-                    if not response:
+                if isinstance(routed, list):
+                    if not routed:
                         raise AssertionError(f"FakeSession ran out of queued responses for {key!r}")
-                    return response.pop(0) if len(response) > 1 else response[0]
-                if callable(response):
-                    return response(method, url, kwargs)
-                return response
-        return self._default
+                    response = routed.pop(0) if len(routed) > 1 else routed[0]
+                elif callable(routed):
+                    response = routed(method, url, kwargs)
+                else:
+                    response = routed
+                break
+        if response is None:
+            response = self._default
+        record["_response_bytes"] = getattr(response, "content", b"") or b""
+        return response
 
     def get(self, url: str, **kwargs: Any) -> FakeResponse:
         return self.request("GET", url, **kwargs)
