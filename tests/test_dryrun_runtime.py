@@ -21,6 +21,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+import telegram_bot.pending_store as pending_mod
 import telegram_bot.telegram_bot as tb
 from telegram_bot import state as state_mod
 from telegram_bot.config import DEFAULT_CONFIG
@@ -33,6 +34,7 @@ MSG_ID = 4242
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(state_mod, "STATE_FILE", str(tmp_path / "state.json"))
+    monkeypatch.setattr(pending_mod, "PENDING_DIR", str(tmp_path / "pending"))
     state_mod.suppress_state_writes(False)
     yield
     state_mod.suppress_state_writes(False)

@@ -22,6 +22,9 @@ state.json.tmp
 state.json.bak
 config.json.bak
 
+# Pending-placement crash records (plan 5.4 F3) -- operator runtime state
+pending/
+
 # Backup copies of source files (e.g. ``foo.py.pre24.bak``). These are one-off
 # working copies made during a change; they are superseded by the file they
 # shadow, and committing them pollutes history and greps. Never track them.

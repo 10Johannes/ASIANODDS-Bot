@@ -91,6 +91,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Max concurrent placements (default 1 = fully serial). With >1, only bets
     # with DIFFERENT bet_signatures run concurrently; identical tips still serialize.
     "bet_queue_max_parallel": 1,
+    # F3 (plan section 5.4): crash recovery for in-flight placements. pending/
+    # records every accepted placement until a terminal outcome lands; when a
+    # previous process died mid-placement the record survives, and on startup
+    # the bot either re-enqueues it (default; the duplicate guard makes that
+    # safe) or, with pending_recovery_on_startup off, only alerts and leaves it
+    # in pending/ for manual review. Entries fresher than
+    # pending_recovery_threshold_seconds are treated as belonging to the current
+    # run and left alone.
+    "pending_recovery_on_startup": True,
+    "pending_recovery_threshold_seconds": 60,
     "maintenance_check_interval_seconds": 30.0,
     # AsianOdds server-side session inactivity timeout (seconds). The client
     # re-logs-in proactively once the session has been idle for about this long,

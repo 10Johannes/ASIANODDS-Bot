@@ -247,6 +247,8 @@ PS3838-Bot/
 - `min_unit`: Minimum unit multiplier
 - `max_unit`: Maximum unit multiplier
 - `min_remaining_balance`: Minimum account credit that must remain **after** a bet is placed (a reserve floor, default `0.0` = disabled). Distinct from `min_stake`, which is the minimum size of a single bet.
+- `pending_recovery_on_startup`: Re-enqueue on startup any placement that was in flight (`pending/`) when the previous process stopped (default `true`). The duplicate guard makes this safe even if the bet was in fact already placed. Set to `false` to only alert and leave the record in `pending/` for manual review.
+- `pending_recovery_threshold_seconds`: Startup recovery ignores pending records fresher than this (default `60`), so a record never races the current run.
 - `odds_tolerance`: Allowed difference between tip odds and API odds
 - `allow_tennis`: Enable/disable Tennis betting
 - `allow_soccer`: Enable/disable Soccer/Football betting

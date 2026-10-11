@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import sys
+import time
 import asyncio
 import tempfile
 import unicodedata
@@ -14,6 +15,7 @@ from typing import Any, Dict, Optional, Iterable, Union
 
 from telethon import TelegramClient, events
 
+from . import pending_store
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier
 
@@ -637,6 +639,7 @@ from .state import (
     unmark_bet_signature,
     record_placement_outcome,
     suppress_state_writes,
+    state_writes_suppressed,
     flush_state,
 )
 from .dry_run import (
@@ -797,6 +800,17 @@ async def enqueue_bet_placement(
     # the same tip arriving while this one is queued/placing is skipped at ingress.
     _mark_bet_processed(resolved, chat, message_id)
 
+    # F3 (plan section 5.4): two-phase marking. The pending/ file is the durable
+    # "in-flight" record: it exists from the moment the tip leaves this choke
+    # point until a terminal outcome is recorded, so a crash at any point is
+    # recovered on the next startup instead of silently losing the tip. The
+    # ingress markers above are the same phase -- they make a duplicate copy of
+    # the tip get skipped while the placement is in flight -- and the pending
+    # record is what makes the crash *window* recoverable. Suppressed during a
+    # dry run: nothing real is in flight, so there is nothing to recover.
+    if not state_writes_suppressed():
+        _write_pending_entry(resolved, chat, message_id, original_message)
+
     if not cfg.get("bet_queue_enabled", True):
         await _place_bet_immediately(
             client_api, resolved, cfg, chat, message_id, original_message
@@ -824,8 +838,76 @@ async def enqueue_bet_placement(
         # F3 (plan section 5.4): a full queue is a rejection, not a silent drop.
         # The pre-mark above exists to stop a duplicate copy of this tip being
         # processed while it is queued; since it was never queued, undo it so
-        # catch-up can legitimately replay the tip.
+        # catch-up can legitimately replay the tip -- and drop the in-flight
+        # record we just wrote for the same reason.
+        if not state_writes_suppressed():
+            _clear_pending_entry(resolved, chat, message_id)
         _unmark_bet_processed(resolved, chat, message_id)
+
+
+async def recover_pending_placements(
+    client_api: AsianOddsClient,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> int:
+    """F3 (plan section 5.4, order 22b): startup crash recovery for in-flight tips.
+
+    Scans ``pending/`` -- one JSON file per placement, written when the tip was
+    accepted and deleted when a terminal outcome was recorded -- and handles
+    every record a previous process left behind. By default each such tip is
+    re-enqueued through the normal placement pipeline (the duplicate guard makes
+    a double-placement impossible if it was in fact already on the book); with
+    ``pending_recovery_on_startup`` off it is only alerted and left in place for
+    manual review. An unreadable record is alerted and kept. In every branch the
+    record is accounted for explicitly -- never silently discarded. Returns the
+    number of records handled.
+    """
+    cfg = dict(load_config()) if cfg is None else cfg
+    threshold = max(0.0, float(cfg.get("pending_recovery_threshold_seconds", 60.0)))
+    re_enqueue = bool(cfg.get("pending_recovery_on_startup", True))
+    handled = 0
+    for key, entry in pending_store.scan_pending():
+        if not (isinstance(entry, dict) and entry.get("resolved")):
+            await log_message(
+                f"[!] Pending placement record {key} is unreadable; "
+                "leaving it in pending/ for manual review (never discarded)."
+            )
+            handled += 1
+            continue
+        if pending_store.entry_age(entry) < threshold:
+            continue
+        handled += 1
+        ctx = format_bet_context(entry["resolved"]) or key
+        if not re_enqueue:
+            await log_message(
+                f"[!] Placement {ctx} was in flight when the previous run "
+                "stopped; pending_recovery_on_startup is off, so the record is "
+                "kept in pending/ for manual review."
+            )
+            continue
+        await log_message(
+            f"[!] Placement {ctx} was in flight when the previous run stopped; "
+            "re-queuing it now."
+        )
+        # Clear first so the re-enqueue writes a fresh record: if it is accepted
+        # the tip is in flight again under this run's timestamp; if the queue
+        # rejects it the tip is un-marked and left replayable. Either way it is
+        # not lost, and not silently dropped.
+        pending_store.clear_pending(key)
+        try:
+            await enqueue_bet_placement(
+                client_api,
+                entry["resolved"],
+                cfg,
+                entry.get("chat"),
+                entry.get("message_id"),
+                entry.get("original_message"),
+            )
+        except Exception as exc:
+            await log_message(
+                f"[!] Could not re-enqueue {ctx}: {exc}; the tip stays "
+                "replayable rather than lost."
+            )
+    return handled
 
 
 async def forward_bet_info(
@@ -1644,6 +1726,11 @@ def _finalize_placement_outcome(
         pass
     if final:
         _mark_bet_processed(resolved, chat, message_id)
+    # F3 (plan section 5.4): a terminal outcome closes the in-flight window --
+    # PLACED/REJECTED_ALL_LEVELS (done) and every SKIPPED_* / failure (attempt
+    # concluded) alike. Whatever the verdict, there is no longer anything for
+    # startup recovery to re-queue, so the pending record goes away with it.
+    _clear_pending_entry(resolved, chat, message_id)
 
 
 def _mark_bet_processed(resolved: Dict[str, Any], chat: Optional[str], message_id: Optional[int]) -> None:
@@ -1655,6 +1742,56 @@ def _mark_bet_processed(resolved: Dict[str, Any], chat: Optional[str], message_i
     try:
         if resolved.get("bet_signature"):
             mark_bet_signature(resolved["bet_signature"])
+    except Exception:
+        pass
+
+
+def _pending_key(
+    resolved: Dict[str, Any], chat: Optional[str], message_id: Optional[int]
+) -> str:
+    """Stable pending/ file key for a placement (bet_signature, else chat:message)."""
+    return pending_store.pending_key_for(chat, message_id, resolved.get("bet_signature"))
+
+
+def _write_pending_entry(
+    resolved: Dict[str, Any],
+    chat: Optional[str],
+    message_id: Optional[int],
+    original_message: Optional[str] = None,
+) -> None:
+    """F3 (plan section 5.4): persist the tip as recoverable-until-terminal.
+
+    Called from the one choke point every placement funnels through, so the
+    record exists for the whole in-flight window: from "accepted" until a
+    terminal outcome is recorded. A failure here must never block placement
+    itself, so it is swallowed and logged rather than raised.
+    """
+    try:
+        key = _pending_key(resolved, chat, message_id)
+        pending_store.write_pending(
+            key,
+            {
+                "key": key,
+                "chat": chat,
+                "message_id": message_id,
+                "original_message": original_message,
+                "bet_signature": resolved.get("bet_signature"),
+                "eventId": resolved.get("eventId"),
+                "stake": resolved.get("stake"),
+                "resolved": pending_store.json_safe(resolved),
+                "written_at": time.time(),
+            },
+        )
+    except Exception:
+        logger.warning("could not write pending record for %s", _pending_key(resolved, chat, message_id), exc_info=True)
+
+
+def _clear_pending_entry(
+    resolved: Dict[str, Any], chat: Optional[str], message_id: Optional[int]
+) -> None:
+    """Close the in-flight window for a placement (missing record is a no-op)."""
+    try:
+        pending_store.clear_pending(_pending_key(resolved, chat, message_id))
     except Exception:
         pass
 
@@ -2259,6 +2396,10 @@ async def _stop_if_already_placed(
             mark_bet_signature(resolved["bet_signature"])
     except Exception:
         pass
+    # F3 (plan section 5.4): "already placed" is terminal for this placement, so
+    # the in-flight record must close too -- otherwise the next startup would
+    # re-queue a bet that is already on the book.
+    _clear_pending_entry(resolved, chat, message_id)
     return True
 
 
@@ -2479,6 +2620,9 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
                     mark_bet_signature(resolved["bet_signature"])
             except Exception:
                 pass
+            # F3 (plan section 5.4): the duplicate verdict is terminal for this
+            # attempt, so the in-flight record closes with it.
+            _clear_pending_entry(resolved, chat, message_id)
             return
     except Exception as dup_check_exc:
         await log_message(f"âš ï¸ Running bet duplicate check failed: {dup_check_exc}")
@@ -2545,6 +2689,9 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
         player_mismatch = verify_resolved_players(resolved)
         if player_mismatch:
             await log_message(_format_failed_bet_message(resolved, reason=player_mismatch))
+            # F3 (plan section 5.4): the placement attempt is over (nothing was
+            # sent), so the in-flight window closes.
+            _clear_pending_entry(resolved, chat, message_id)
             return
 
         # Read retry configuration upfront so it's available if first placement fails
@@ -4299,6 +4446,15 @@ def run() -> None:
     # while the comment claimed the opposite.
     _stall_monitor.start(loop=client.loop)
     client.loop.run_until_complete(send_startup_help())
+    # F3 (plan section 5.4): re-queue (or alert on) any placement a previous
+    # process left in flight -- a crash must never silently lose a tip. Runs
+    # before the loop starts dispatching messages so recovered tips compete
+    # fairly with new ones in the queue, and the duplicate guard makes a
+    # double-placement impossible if the bet was already on the book.
+    try:
+        client.loop.run_until_complete(recover_pending_placements(client_api, cfg))
+    except Exception as exc:
+        print(f"[!] Pending-placement recovery failed: {exc}")
     client.run_until_disconnected()
 
     # Stop the stall monitor (M3) and the feed mirror poller cleanly, so neither
