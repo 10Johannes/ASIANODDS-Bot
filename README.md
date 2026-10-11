@@ -58,14 +58,30 @@ ASIANODDS_PASSWORD=your_asianodds_password
 
 ### 4. Initial Configuration
 
-The bot uses `config.json` for betting configuration. A default configuration is created automatically, but you can customize it:
+The bot reads its betting configuration from `config.json`, but that file is
+**local operator runtime state, not application configuration**. Roughly thirty
+chat commands rewrite the entire document whenever you change a setting, and the
+bot creates the file on first save if it is missing. It is therefore gitignored
+and never committed, so deployed values live outside version control and
+`git status` stays clean no matter how often the bot rewrites its own state.
+
+The versioned reference is [`config.example.json`](config.example.json), a
+complete dump of the built-in defaults. Copy it to `config.json` to start from a
+full config and edit the values you care about:
+
+```powershell
+Copy-Item config.example.json config.json
+```
+
+Every key is documented under [Config.json Options](#configjson-options) below.
+A short illustrative subset:
 
 ```json
 {
     "base_stake": 5,
     "min_stake": 5,
     "max_stake": 20,
-    "min_unit": 0.5,
+    "min_unit": 1,
     "max_unit": 2,
     "min_remaining_balance": 0,
     "channel_settings": {
@@ -217,7 +233,8 @@ The bot responds to commands sent in the configured Telegram channel:
 PS3838-Bot/
 ├── main.py                    # Entry point
 ├── requirements.txt           # Python dependencies
-├── config.json               # Bot configuration
+├── config.json               # Local runtime state (gitignored; create from config.example.json)
+├── config.example.json       # Versioned reference configuration (all defaults)
 ├── .env                      # Environment variables (create this)
 ├── .env.example              # Example environment file
 ├── Dockerfile               # Docker configuration
@@ -240,6 +257,9 @@ PS3838-Bot/
 ## Configuration Details
 
 ### Config.json Options
+
+These keys live in the local, gitignored `config.json`. The same keys with their
+default values are in the versioned `config.example.json`.
 
 - `base_stake`: Default stake amount
 - `min_stake`: Minimum allowed stake

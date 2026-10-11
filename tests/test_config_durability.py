@@ -535,9 +535,62 @@ class TestRealConfigIsUntouched:
 
     def test_repository_config_is_unmodified_by_importing_config(self) -> None:
         repo_config = Path(config_mod.__file__).parent.parent / "config.json"
+        if not repo_config.exists():
+            # F44: config.json is local operator runtime state. On a fresh
+            # checkout it does not exist at all, and importing must not
+            # fabricate one.
+            config_mod.load_config()
+            assert not repo_config.exists(), "importing created the repository config.json"
+            return
         # Importing and loading must be read-only. mtime is the cheap signal that
         # nothing rewrote it; content is checked against a fresh read so the
         # assertion holds even on filesystems with coarse timestamps.
         before = repo_config.read_bytes()
         config_mod.load_config()
         assert repo_config.read_bytes() == before
+
+
+# ---------------------------------------------------------------------------
+# F44 (plan 5.3, Option A): config.json is runtime state, not configuration
+# ---------------------------------------------------------------------------
+
+
+class TestConfigOwnershipModel:
+    """F44 — ``config.json`` is operator runtime state, not configuration.
+
+    ~30 command handlers rewrite the whole file on every change, so a committed
+    ``config.json`` makes the working tree permanently dirty and mixes operator
+    intent with ``json.dump`` artifacts (key reordering, stripped trailing
+    newline). The ownership model is plan §5.3 **Option A**: the repository
+    ships a versioned reference (``config.example.json``), ``config.json`` is
+    gitignored local state, and deployed values live outside version control.
+
+    The plan's test for Option A is ``test_example_config_is_valid``: the
+    shipped example parses and survives ``load_config`` normalization. The
+    example is a dump of the runtime's *normalized* defaults (``load_config()``
+    on a missing file), which is the right content precisely because it
+    round-trips trivially — the reference cannot drift from what the runtime
+    actually runs with.
+    """
+
+    def test_example_config_is_valid(self, isolated_config) -> None:
+        """The shipped example parses and survives ``load_config`` normalization.
+
+        The two claims together pin the ownership model:
+
+        1. The example matches the runtime's defaults — a full, authoritative
+           reference. A truncated example would be documentation of a config
+           that can never exist.
+        2. Pointing the runtime at the example loads it back unchanged:
+           normalization is idempotent on the (already-normalized) example, so a
+           copied example never surprises the operator with values the merge
+           silently rewrites.
+        """
+        example_path = Path(config_mod.__file__).parent.parent / "config.example.json"
+        payload = json.loads(example_path.read_text(encoding="utf-8"))
+
+        assert payload == config_mod.DEFAULT_CONFIG
+
+        isolated_config.write_text(json.dumps(payload), encoding="utf-8")
+        loaded = config_mod.load_config()
+        assert json.dumps(loaded, sort_keys=True) == json.dumps(payload, sort_keys=True)

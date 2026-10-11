@@ -49,16 +49,35 @@ jobs:
       - name: Run the suite
         run: python -m pytest -q
 
-      # A test that writes config.json or state.json is the F43 failure mode
-      # reproduced inside CI: a real config write from a unit test, against the
-      # checked-in live configuration. These two files hold stakes and force
-      # flags, so a suite that edits them is a suite with side effects, and a
-      # dirty tree here means the test wrote to the repo rather than a fixture.
-      - name: Assert the suite did not mutate tracked state files
+      # F44 (plan 5.3). config.json is local operator runtime state, not
+      # configuration: untracked and gitignored, with config.example.json as the
+      # versioned reference. Because a test that writes the repository config is
+      # the F43/F44 failure mode reproduced inside CI, the ownership model is
+      # asserted here and the whole working tree must be clean after the suite --
+      # no modified tracked files, no stray untracked files. A dirty tree means
+      # the test wrote to the repo rather than to a fixture.
+      - name: Assert config.json is untracked and the suite left the tree clean
         run: |
-          if ! git diff --exit-code -- config.json state.json; then
-            echo "::error::The test suite modified config.json or state.json."
+          if git ls-files --error-unmatch config.json >/dev/null 2>&1; then
+            echo "::error::config.json is tracked; F44 requires it to be local runtime state."
+            exit 1
+          fi
+          if ! git check-ignore -q config.json; then
+            echo "::error::config.json is not gitignored; F44 requires it to be ignored."
+            exit 1
+          fi
+          # A fresh checkout has neither file. Because both are now gitignored,
+          # `git status` cannot see them, so assert their absence directly: a
+          # test that writes the real config/state file is the F43/F44 defect
+          # reproduced in CI.
+          if [ -e config.json ] || [ -e state.json ]; then
+            echo "::error::The test suite created config.json or state.json in the repo."
             echo "Tests must use fixtures or monkeypatched paths, never the real files."
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::The test suite left the working tree dirty:"
+            git status --porcelain
             exit 1
           fi
 
