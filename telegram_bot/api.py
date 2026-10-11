@@ -254,11 +254,17 @@ class AsianOddsClient:
         self._last_feeds_call: Dict[int, float] = {}
         # Short-lived GetFeeds cache to avoid duplicate calls (resolver + enrich)
         self._feeds_cache: Dict[tuple, tuple[float, Dict[str, Any]]] = {}
+        # F1 (plan §4.2): ``get_feeds_sync`` now runs on a worker thread, so the
+        # feeds cache and the rate-limit clock are touched from more than one
+        # thread. One lock guards both; ``_feeds_inflight`` single-flights
+        # concurrent fetches for the same cache key so a burst (mirror poller +
+        # resolver) cannot stampede the API.
+        self._feeds_lock = threading.Lock()
+        self._feeds_inflight: Dict[tuple, Dict[str, Any]] = {}
 
         # F30: short-lived cache for the account-wide bet lists. Own lock because
         # the acceptance poll runs on a worker thread (asyncio.to_thread) while
-        # the main loop may touch the same client -- the feeds cache above is
-        # mutated from worker threads without one (that is F2's pattern).
+        # the main loop may touch the same client.
         self._bets_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._bets_cache_lock = threading.Lock()
     
@@ -649,14 +655,20 @@ class AsianOddsClient:
         self._update_activity()
         return data
     
-    async def _wait_for_feeds_rate_limit(self, market_type_id: int) -> None:
-        """Sleep if needed to respect AsianOdds GetFeeds rate limits."""
+    def _wait_for_feeds_rate_limit_sync(self, market_type_id: int) -> None:
+        """Sleep if needed to respect AsianOdds GetFeeds rate limits.
+
+        Blocking counterpart of the old async wait: it runs on the worker thread
+        that :meth:`get_feeds_sync` occupies, never on the event loop. Only the
+        read of ``_last_feeds_call`` is lock-guarded; the wait itself stays
+        best-effort (the pre-F1 code never reserved the interval up front).
+        """
         min_interval = self._FEEDS_RATE_LIMITS.get(market_type_id, 10.0)
-        last_call = self._last_feeds_call.get(market_type_id, 0)
+        with self._feeds_lock:
+            last_call = self._last_feeds_call.get(market_type_id, 0)
         elapsed = time.time() - last_call
         if elapsed < min_interval:
-            wait = min_interval - elapsed
-            await asyncio.sleep(wait)
+            time.sleep(min_interval - elapsed)
 
     async def get_feeds(
         self,
@@ -668,27 +680,105 @@ class AsianOddsClient:
         odds_format: Optional[str] = None,
         since: Optional[int] = None,
     ) -> Dict[str, Any]:
+        """Get odds/feeds for matches (async facade; see :meth:`get_feeds_sync`).
+
+        F1 (plan §4.2): the body is synchronous ``requests`` I/O plus
+        ``ensure_authenticated`` (which can ``time.sleep`` through an auth
+        backoff and relogin). Running that inline froze the event loop for the
+        whole call -- minutes in the worst case. ``asyncio.to_thread`` hands it to
+        a worker thread; the coroutine name is preserved so every
+        ``await client.get_feeds(...)`` call site is unchanged.
         """
-        Get odds/feeds for matches.
-        
+        return await asyncio.to_thread(
+            self.get_feeds_sync,
+            sports_type=sports_type,
+            market_type_id=market_type_id,
+            bookies=bookies,
+            leagues=leagues,
+            odds_format=odds_format,
+            since=since,
+        )
+
+    def get_feeds_sync(
+        self,
+        *,
+        sports_type: int,
+        market_type_id: int = 1,  # 0=Live, 1=Today, 2=Early
+        bookies: Optional[str] = None,
+        leagues: Optional[str] = None,
+        odds_format: Optional[str] = None,
+        since: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Blocking GetFeeds. Always runs off the event loop (see :meth:`get_feeds`).
+
         Rate limits (enforced automatically):
         - Live Market (0): 5 seconds between calls
         - Today Market (1): 10 seconds between calls
         - Early Market (2): 20 seconds between calls
+
+        Concurrent callers for the same cache key are single-flighted: one
+        thread fetches, the rest wait and then reuse the fresh cache entry, so a
+        burst cannot stampede the API.
         """
         self.ensure_authenticated()
 
         cache_key = (sports_type, market_type_id, bookies or self.default_bookies, leagues, odds_format or self.odds_format, since)
-        cached = self._feeds_cache.get(cache_key)
-        if cached is not None:
-            cached_at, cached_data = cached
-            ttl = self._FEEDS_RATE_LIMITS.get(market_type_id, 10.0)
-            if time.time() - cached_at < ttl:
-                return cached_data
+        ttl = self._FEEDS_RATE_LIMITS.get(market_type_id, 10.0)
 
+        # Fresh-cache fast path and single-flight leader election. ``cached``
+        # holds the (possibly stale) entry the 429-exhaustion path falls back to,
+        # matching pre-F1 behaviour.
+        cached: Optional[tuple] = None
+        while True:
+            with self._feeds_lock:
+                cached = self._feeds_cache.get(cache_key)
+                if cached is not None and time.time() - cached[0] < ttl:
+                    return cached[1]
+                slot = self._feeds_inflight.get(cache_key)
+                if slot is None:
+                    slot = {"event": threading.Event(), "error": None}
+                    self._feeds_inflight[cache_key] = slot
+                    break
+            # Another thread is already fetching this key: wait for it, then
+            # either reuse its result (fresh cache) or re-raise its failure.
+            slot["event"].wait()
+            if slot["error"] is not None:
+                raise slot["error"]
+
+        try:
+            return self._fetch_feeds(
+                cache_key,
+                cached,
+                market_type_id,
+                sports_type,
+                bookies,
+                leagues,
+                odds_format,
+                since,
+            )
+        except BaseException as exc:
+            slot["error"] = exc
+            raise
+        finally:
+            with self._feeds_lock:
+                self._feeds_inflight.pop(cache_key, None)
+                slot["event"].set()
+
+    def _fetch_feeds(
+        self,
+        cache_key: tuple,
+        cached: Optional[tuple],
+        market_type_id: int,
+        sports_type: int,
+        bookies: Optional[str],
+        leagues: Optional[str],
+        odds_format: Optional[str],
+        since: Optional[int],
+    ) -> Dict[str, Any]:
+        """Single-flight leader: rate-limit wait, request, retries, caching."""
         # Respect rate limits before making the request
-        await self._wait_for_feeds_rate_limit(market_type_id)
-        
+        self._wait_for_feeds_rate_limit_sync(market_type_id)
+
         url = f"{self._service_url}/GetFeeds"
         params: Dict[str, Any] = {
             "sportsType": sports_type,
@@ -703,7 +793,7 @@ class AsianOddsClient:
             params["leagues"] = leagues
         if since is not None and since > 0:
             params["since"] = since
-        
+
         # Retry logic for 429 rate limit responses and expired sessions.
         max_retries = 3
         auth_retried = False
@@ -721,10 +811,11 @@ class AsianOddsClient:
                     if attempt < max_retries:
                         # Back off: use the rate limit interval + extra buffer
                         backoff = self._FEEDS_RATE_LIMITS.get(market_type_id, 10.0) * (attempt + 2)
-                        await asyncio.sleep(backoff)
+                        time.sleep(backoff)
                         continue
                     if cached is not None:
-                        self._last_feeds_call[market_type_id] = time.time()
+                        with self._feeds_lock:
+                            self._last_feeds_call[market_type_id] = time.time()
                         return cached[1]
                     break
                 break
@@ -737,12 +828,14 @@ class AsianOddsClient:
             break
 
         # Record the time of this successful call for rate limiting
-        self._last_feeds_call[market_type_id] = time.time()
+        with self._feeds_lock:
+            self._last_feeds_call[market_type_id] = time.time()
 
         resp.raise_for_status()
-        
+
         data = self._parse_response(resp, "GetFeeds")
-        self._feeds_cache[cache_key] = (time.time(), data)
+        with self._feeds_lock:
+            self._feeds_cache[cache_key] = (time.time(), data)
         self._update_activity()
         return data
     
