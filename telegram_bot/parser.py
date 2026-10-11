@@ -580,7 +580,10 @@ def parse_bet_message(
             handicap_raw = None
             preferred_unit = "Games" if unit_word.startswith("game") else "Sets"
 
-        odds_match = re.search(r"@\s*([0-9]+(?:[.,][0-9]+)?)", message_text)
+        # F23: derive the odds from this function's own argument, not the
+        # ``message_text`` closure. Equivalent while the caller passes every
+        # line, but silently wrong the moment a caller passes a subset.
+        odds_match = re.search(r"@\s*([0-9]+(?:[.,][0-9]+)?)", "\n".join(lines_list))
         if not odds_match:
             return None
 
@@ -1037,12 +1040,17 @@ def parse_bet_message(
     vs_pat = r"(?<!\w)(?:vs|v\.?s\.?|versus|-vs-)(?!\w)"
     players_match = None
     players_line_idx: Optional[int] = None
-    
+    # ``home``/``away`` are populated as soon as the matchup is known, and stay
+    # None to mean "the names still have to be unpacked from players_match
+    # below". This replaces the old ``'home' not in locals()`` introspection
+    # (F23): adding any local named ``home``/``away`` above that check silently
+    # changed behaviour.
+    home: Optional[str] = None
+    away: Optional[str] = None
+
     # If we already extracted home/away from the "New tip from ... in Pre-match X versus Y" line, use those
     if _tip_line_home and _tip_line_away:
         home, away = _tip_line_home, _tip_line_away
-        # Create a fake match object flag so downstream code knows we have players
-        players_match = True  # truthy sentinel
     else:
         players_match = re.search(rf"(.+?)\s*[-–—]*\s*{vs_pat}\s*[-–—]*\s*(.+)", message_text, re.IGNORECASE)
     
@@ -1053,7 +1061,7 @@ def parse_bet_message(
                 players_match = match_line_match
         
         # For compact single-line messages, try to extract just the team names around "versus"
-        if players_match and players_match is not True:
+        if players_match:
             home_raw, away_raw = players_match.groups()
             home_raw, away_raw = home_raw.strip(), away_raw.strip()
             
@@ -1084,24 +1092,25 @@ def parse_bet_message(
             
             home, away = home_clean, away_clean
     
-    if not players_match and lines:
-        # Fallback for labeled match line: "MATCH: Player A vs Player B"
-        for line in lines:
-            labeled = re.search(rf"match\s*\d*\s*:\s*(.+?)\s*[-–—]*\s*{vs_pat}\s*[-–—]*\s*(.+)", line, re.IGNORECASE)
-            if labeled:
-                players_match = labeled
-                break
+    if home is None or away is None:
+        if not players_match and lines:
+            # Fallback for labeled match line: "MATCH: Player A vs Player B"
+            for line in lines:
+                labeled = re.search(rf"match\s*\d*\s*:\s*(.+?)\s*[-–—]*\s*{vs_pat}\s*[-–—]*\s*(.+)", line, re.IGNORECASE)
+                if labeled:
+                    players_match = labeled
+                    break
+            if not players_match:
+                # Fallback for formats using a dash: "Player A - Player B"
+                for idx, line in enumerate(lines):
+                    if _is_probable_matchup_line(line):
+                        dash_match = re.match(r"(.+?)\s*[-–—]\s*(.+)", line)
+                        if dash_match:
+                            players_match = dash_match
+                            players_line_idx = idx
+                            break
         if not players_match:
-            # Fallback for formats using a dash: "Player A - Player B"
-            for idx, line in enumerate(lines):
-                if _is_probable_matchup_line(line):
-                    dash_match = re.match(r"(.+?)\s*[-–—]\s*(.+)", line)
-                    if dash_match:
-                        players_match = dash_match
-                        players_line_idx = idx
-                        break
-    if not players_match:
-        return None
+            return None
 
     # Record which line holds the matchup so the title scan below can skip
     # ahead of it (otherwise the first line of the message — e.g. a channel
@@ -1112,8 +1121,8 @@ def parse_bet_message(
                 players_line_idx = _idx
                 break
 
-    # Only extract from groups if we haven't already cleaned the names above
-    if 'home' not in locals() or 'away' not in locals():
+    # Only extract from groups if we haven't already cleaned the names above.
+    if home is None or away is None:
         home, away = players_match.groups()
         home, away = home.strip(), away.strip()
     
