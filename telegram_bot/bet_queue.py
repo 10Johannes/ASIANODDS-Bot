@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -8,6 +9,8 @@ from typing import Any, Callable, Dict, List, Optional
 from .api import AsianOddsClient
 from .config import load_config
 from .maintenance import check_api_maintenance, exception_indicates_maintenance
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -47,6 +50,13 @@ class BetPlacementQueue:
         self._maintenance_paused = False
         self._last_maintenance_log = 0.0
         self._started = False
+        # F6 (plan section 4.3): lifecycle state for a bounded shutdown.
+        # ``_busy`` holds the worker tasks currently inside place_fn; ``_stopping``
+        # asks a worker to exit after its current job; ``_shutdown`` makes
+        # shutdown() idempotent.
+        self._busy: set = set()
+        self._stopping = False
+        self._shutdown = False
 
     def _ensure_queue(self) -> asyncio.Queue[PlacementJob]:
         """Lazily initialize the queue on first access (ensures running event loop)."""
@@ -71,15 +81,16 @@ class BetPlacementQueue:
         # Lazily start the worker pool on first use (ensures a running event loop exists).
         if not self._started:
             self._started = True
-            loop = asyncio.get_event_loop()
-            n_workers = self._max_workers
-            if n_workers is None:
-                cfg = load_config()
-                n_workers = int(cfg.get("bet_queue_max_parallel", 1) or 1)
-            n_workers = max(1, min(int(n_workers), self._MAX_WORKERS_CAP))
-            self._worker_tasks = [
-                loop.create_task(self._run_worker(i)) for i in range(n_workers)
-            ]
+            if not self._shutdown:
+                loop = asyncio.get_event_loop()
+                n_workers = self._max_workers
+                if n_workers is None:
+                    cfg = load_config()
+                    n_workers = int(cfg.get("bet_queue_max_parallel", 1) or 1)
+                n_workers = max(1, min(int(n_workers), self._MAX_WORKERS_CAP))
+                self._worker_tasks = [
+                    loop.create_task(self._run_worker(i)) for i in range(n_workers)
+                ]
 
         cfg = load_config()
         max_size = int(cfg.get("bet_queue_max_size", 30))
@@ -95,8 +106,14 @@ class BetPlacementQueue:
             await self._log_fn(f"📥 Bet queued (position {position})…")
 
     async def _run_worker(self, worker_id: int) -> None:
+        queue = self._ensure_queue()
+        current = asyncio.current_task()
         while True:
-            job = await self._ensure_queue().get()
+            job = await queue.get()
+            # Mark busy synchronously (no await between get() and this add), so a
+            # concurrent shutdown can always tell an in-flight worker from an idle
+            # one and will not cancel a placement that is mid-window (F6/F35).
+            self._busy.add(current)
             key = self._job_key(job)
             try:
                 await self._wait_until_api_available(job.client_api)
@@ -118,7 +135,10 @@ class BetPlacementQueue:
                         except Exception as exc:
                             is_maint, reason = exception_indicates_maintenance(exc)
                             if not is_maint:
-                                break
+                                # A real placement failure. Surface it (F6) rather
+                                # than silently breaking; control still returns to
+                                # the next job exactly as before.
+                                raise
                             await self._notify_maintenance(reason)
                             await self._wait_until_api_available(job.client_api)
                 finally:
@@ -129,10 +149,54 @@ class BetPlacementQueue:
                 delay = float(cfg.get("bet_queue_delay_seconds", 3.0) or 0.0)
                 if delay > 0:
                     await asyncio.sleep(delay)
-            except Exception:
-                pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # F6: this used to be a bare ``except Exception: pass`` that hid
+                # every worker-level failure. Keep a traceback for forensics and
+                # tell the operator, but never let one bad job kill the worker.
+                logger.exception("bet queue worker %s failed", worker_id)
+                try:
+                    await self._log_fn(f"⚠️ Bet queue worker error: {exc!r}")
+                except Exception:
+                    pass
             finally:
-                self._ensure_queue().task_done()
+                self._busy.discard(current)
+                queue.task_done()
+
+            if self._stopping:
+                return
+
+    async def shutdown(self, grace_seconds: float = 3.0) -> None:
+        """Stop the worker pool, bounded and idempotent (F6, plan section 4.3).
+
+        Idle workers are cancelled at once. A worker that is already inside
+        ``place_fn`` is given up to ``grace_seconds`` to finish, so the window
+        between the API accepting a bet and its reference being recorded is not
+        interrupted -- cancelling there loses the reference and a later retry can
+        double-place (F35). Anything still running after the grace is cancelled.
+        Safe to call more than once.
+        """
+        if self._shutdown:
+            return
+        self._shutdown = True
+        self._stopping = True
+
+        tasks = list(self._worker_tasks)
+        self._worker_tasks = []
+        if not tasks:
+            return
+
+        idle = [t for t in tasks if t not in self._busy]
+        busy = [t for t in tasks if t in self._busy]
+        for task in idle:
+            task.cancel()
+        if busy:
+            await asyncio.wait(busy, timeout=grace_seconds)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     def _job_key(job: PlacementJob) -> str:

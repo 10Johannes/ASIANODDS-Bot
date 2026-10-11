@@ -652,6 +652,46 @@ from .metrics import (
 _active_retry_signatures: set[str] = set()
 
 
+# F5 (plan section 4.3): every fire-and-forget retry task is parked here so it
+# can be inspected/cancelled, and so an exception it raised is retrieved. A bare
+# create_task whose coroutine raises is dropped: CPython only learns of the
+# exception when the task is GC'd and then emits "Task exception was never
+# retrieved" to stderr, with no operator-visible signal. The done-callback both
+# discards the reference (so the set does not grow without bound) and logs.
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _on_task_done(task: asyncio.Task) -> None:
+    """Done-callback for :func:`spawn_background`: discard + surface failures."""
+    _BACKGROUND_TASKS.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        try:
+            logger.error(
+                "Background task failed: %s: %s",
+                type(exc).__name__,
+                exc,
+                exc_info=exc,
+            )
+        except Exception:
+            # Instrumentation must never turn into a second failure.
+            pass
+
+
+def spawn_background(coro) -> asyncio.Task:
+    """Create a retry/background task and keep a strong reference to it (F5).
+
+    All fire-and-forget retry spawns funnel through here so that M20 (untracked
+    tasks) is zero by construction rather than by inspection.
+    """
+    task = asyncio.get_running_loop().create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_on_task_done)
+    return task
+
+
 def _extract_bets_for_export(payload: Optional[Dict[str, Any]]) -> list[Dict[str, Any]]:
     """Normalize AsianOdds bet payloads into a single list."""
     if not payload:
@@ -1015,7 +1055,7 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
                     continue
                 if sig:
                     _active_retry_signatures.add(sig)
-                asyncio.create_task(_retry_resolve_event(client_api, bet_info, cfg, chat, message_id, message_text, client, forwarder_channels))
+                spawn_background(_retry_resolve_event(client_api, bet_info, cfg, chat, message_id, message_text, client, forwarder_channels))
                 continue
 
         # Try immediate odds enrichment
@@ -1037,7 +1077,7 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
                     continue
                 if sig:
                     _active_retry_signatures.add(sig)
-                asyncio.create_task(_retry_enrich_odds(client_api, resolved, bet_info, cfg, chat, message_id, message_text, client, forwarder_channels))
+                spawn_background(_retry_enrich_odds(client_api, resolved, bet_info, cfg, chat, message_id, message_text, client, forwarder_channels))
                 continue
 
         # If we get here, both resolution and odds enrichment succeeded immediately
@@ -1096,7 +1136,7 @@ async def _retry_resolve_event(client_api: AsianOddsClient, bet_info: Dict[str, 
                     if not (inner_sig and inner_sig in _active_retry_signatures):
                         if inner_sig:
                             _active_retry_signatures.add(inner_sig)
-                        asyncio.create_task(_retry_enrich_odds(client_api, resolved, bet_info, cfg, chat, message_id, original_message, client, forwarder_channels))
+                        spawn_background(_retry_enrich_odds(client_api, resolved, bet_info, cfg, chat, message_id, original_message, client, forwarder_channels))
                 return
         
         skip_reason = bet_info.get("_skip_reason")
@@ -2141,6 +2181,58 @@ async def _fetch_available_balance(
     return None
 
 
+async def _stop_if_already_placed(
+    client_api: AsianOddsClient,
+    resolved: Dict[str, Any],
+    cfg: Dict[str, Any],
+    chat: Optional[str],
+    message_id: Optional[int],
+    *,
+    note: str = "",
+    action: str = "stopping retries",
+) -> bool:
+    """F39 (plan section 4.3): the single "already placed -> mark -> stop" step.
+
+    The retry ladder and the immediate-placement re-take path each used to carry
+    their own copy of this sequence (and ``_bet_already_placed`` was called three
+    times per retry iteration). This is the one copy.
+
+    Returns True when the caller must stop: the guard positively found the bet
+    (DUPLICATE), or the guard could not decide and the configured policy is
+    fail-closed (UNKNOWN). ``note`` disambiguates call sites in the operator log
+    (e.g. ``"(after refresh)"``) and ``action`` is the verb phrase that fits the
+    caller (``"stopping retries"`` vs ``"skipping re-take"``).
+    """
+    guard = await asyncio.to_thread(_bet_already_placed, client_api, resolved)
+    if not guard_blocks(guard, cfg):
+        return False
+
+    event_id = resolved.get("eventId")
+    if guard is GuardResult.UNKNOWN:
+        await log_message(
+            f"Guard for event {event_id} inconclusive; "
+            f"{action} (fail-closed on unknown guard)."
+        )
+        return True
+
+    prefix = f"⚠️ Bet already placed for event {event_id}"
+    if note:
+        prefix += f" ({note})"
+    await log_message(f"{prefix}, {action}.")
+
+    if chat is not None and message_id is not None:
+        try:
+            mark_bet_for_message(chat, int(message_id))
+        except Exception:
+            pass
+    try:
+        if resolved.get("bet_signature"):
+            mark_bet_signature(resolved["bet_signature"])
+    except Exception:
+        pass
+    return True
+
+
 async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, Any], cfg: Dict[str, Any], chat: Optional[str], message_id: Optional[int], original_message: Optional[str] = None, first_reason: Optional[str] = None) -> None:
     """Background task to retry bet placement without blocking new messages"""
     resolved["_is_placement_retry"] = True
@@ -2161,27 +2253,7 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
         # Before logging a new retry failure message, check API running bets.
         # This prevents noisy "retake" failure messages when the bet is already placed.
         try:
-            _guard = await asyncio.to_thread(_bet_already_placed, client_api, resolved)
-            if guard_blocks(_guard, cfg):
-                if _guard is GuardResult.UNKNOWN:
-                    await log_message(
-                        f"Guard for event {resolved.get('eventId')} inconclusive; "
-                        "stopping retries (fail-closed on unknown guard)."
-                    )
-                    return
-                await log_message(
-                    f"âš ï¸ Bet already placed for event {resolved.get('eventId')}, stopping retries."
-                )
-                if chat is not None and message_id is not None:
-                    try:
-                        mark_bet_for_message(chat, int(message_id))
-                    except Exception:
-                        pass
-                try:
-                    if resolved.get("bet_signature"):
-                        mark_bet_signature(resolved["bet_signature"])
-                except Exception:
-                    pass
+            if await _stop_if_already_placed(client_api, resolved, cfg, chat, message_id):
                 return
         except Exception:
             # Non-fatal; continue with regular retry flow.
@@ -2199,35 +2271,6 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
         await asyncio.sleep(interval_place * 60)
         
         try:
-            # If bet already appears in running bets, stop retrying and mark as done
-            try:
-                _guard = await asyncio.to_thread(_bet_already_placed, client_api, resolved)
-                if guard_blocks(_guard, cfg):
-                    if _guard is GuardResult.UNKNOWN:
-                        await log_message(
-                            f"Guard for event {resolved.get('eventId')} inconclusive; "
-                            "stopping retries (fail-closed on unknown guard)."
-                        )
-                        return
-                    await log_message(
-                        f"âš ï¸ Bet already placed for event {resolved.get('eventId')}, stopping retries."
-                    )
-                    if chat is not None and message_id is not None:
-                        try:
-                            mark_bet_for_message(chat, int(message_id))
-                        except Exception:
-                            pass
-                    # Mark signature too to avoid cross-channel duplicates
-                    try:
-                        if resolved.get("bet_signature"):
-                            mark_bet_signature(resolved["bet_signature"])
-                    except Exception:
-                        pass
-                    return
-            except Exception:
-                # Non-fatal; continue with balance check and retry
-                pass
-
             # Refresh line/odds so we don't keep reusing stale lineIds after a failure
             refreshed = await _refresh_line_before_retry(client_api, resolved, cfg)
             if not refreshed:
@@ -2236,27 +2279,9 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
 
             # Re-run duplicate check with the refreshed lineId to avoid double-bets if a manual bet slipped in
             try:
-                _guard = await asyncio.to_thread(_bet_already_placed, client_api, resolved)
-                if guard_blocks(_guard, cfg):
-                    if _guard is GuardResult.UNKNOWN:
-                        await log_message(
-                            f"Guard for event {resolved.get('eventId')} inconclusive; "
-                            "stopping retries (fail-closed on unknown guard)."
-                        )
-                        return
-                    await log_message(
-                        f"âš ï¸ Bet already placed for event {resolved.get('eventId')} (after refresh), stopping retries."
-                    )
-                    if chat is not None and message_id is not None:
-                        try:
-                            mark_bet_for_message(chat, int(message_id))
-                        except Exception:
-                            pass
-                    try:
-                        if resolved.get("bet_signature"):
-                            mark_bet_signature(resolved["bet_signature"])
-                    except Exception:
-                        pass
+                if await _stop_if_already_placed(
+                    client_api, resolved, cfg, chat, message_id, note="after refresh"
+                ):
                     return
             except Exception:
                 pass
@@ -2517,35 +2542,6 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
             has_error = "error" in str(st).lower() or "failed" in str(st).lower()
             return has_stake and has_odds and not has_error
 
-        async def _already_running_stop(note: str) -> bool:
-            """
-            Before any re-take/retry placement, confirm via API whether bet is already placed
-            (running bets OR the prior attempt's placement reference).
-            """
-            _guard = await asyncio.to_thread(_bet_already_placed, client_api, resolved)
-            if guard_blocks(_guard, cfg):
-                if _guard is GuardResult.UNKNOWN:
-                    await log_message(
-                        f"Guard for event {resolved.get('eventId')} inconclusive; "
-                        "skipping re-take (fail-closed on unknown guard)."
-                    )
-                    return True
-                await log_message(
-                    f"âš ï¸ Bet already placed for event {resolved.get('eventId')} ({note}), skipping re-take."
-                )
-                if chat is not None and message_id is not None:
-                    try:
-                        mark_bet_for_message(chat, int(message_id))
-                    except Exception:
-                        pass
-                try:
-                    if resolved.get("bet_signature"):
-                        mark_bet_signature(resolved["bet_signature"])
-                except Exception:
-                    pass
-                return True
-            return False
-
         # Place bet and check if it was successful
         result = None
         first_reason: Optional[str] = None
@@ -2556,7 +2552,10 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
             first_reason = _extract_failure_reason(exc=exc)
             # If the first call reached the API but id was already consumed, retry immediately with a fresh id.
             if _is_duplicate_unique_request_reason(first_reason):
-                if await _already_running_stop("duplicate request id check"):
+                if await _stop_if_already_placed(
+                    client_api, resolved, cfg, chat, message_id,
+                    note="duplicate request id check", action="skipping re-take",
+                ):
                     return
                 try:
                     _renew_unique_request_id(resolved)
@@ -2574,12 +2573,18 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
             for _ in range(quick_place_attempts):
                 if quick_place_delay_seconds > 0:
                     await asyncio.sleep(quick_place_delay_seconds)
-                if await _already_running_stop("quick retry pre-check"):
+                if await _stop_if_already_placed(
+                    client_api, resolved, cfg, chat, message_id,
+                    note="quick retry pre-check", action="skipping re-take",
+                ):
                     return
                 refreshed = await _refresh_line_before_retry(client_api, resolved, cfg)
                 if not refreshed:
                     continue
-                if await _already_running_stop("quick retry pre-check"):
+                if await _stop_if_already_placed(
+                    client_api, resolved, cfg, chat, message_id,
+                    note="quick retry pre-check", action="skipping re-take",
+                ):
                     return
                 try:
                     _renew_unique_request_id(resolved)
@@ -2596,7 +2601,7 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
         if result is None or not is_bet_submitted_ao(result):
             # Start minute-based retry if configured (prevent recursive retry chains)
             if attempts_left_place > 0 and not resolved.get("_is_placement_retry"):
-                asyncio.create_task(_retry_bet_placement(client_api, resolved, cfg, chat, message_id, original_message, first_reason))
+                spawn_background(_retry_bet_placement(client_api, resolved, cfg, chat, message_id, original_message, first_reason))
             else:
                 await log_message(_format_failed_bet_message(resolved, reason=first_reason or "Bet placement failed"))
             return
@@ -2607,7 +2612,7 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
             return
 
         if attempts_left_place > 0 and not resolved.get("_is_placement_retry"):
-            asyncio.create_task(
+            spawn_background(
                 _retry_bet_placement(
                     client_api,
                     resolved,
@@ -4005,7 +4010,7 @@ def run() -> None:
                         os._exit(2)
                 
                 # Schedule restart task
-                asyncio.create_task(restart_bot())
+                spawn_background(restart_bot())
                 return
 
         # Determine which channel this message came from.
@@ -4275,6 +4280,18 @@ def run() -> None:
         try:
             client.loop.run_until_complete(asyncio.wait_for(mirror_task, timeout=2.0))
         except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
+    # F6 (plan section 4.3): stop the bet-placement workers. A worker that is
+    # mid-PlaceBet is given a bounded grace period to finish so its placement
+    # reference is still recorded; an idle worker is cancelled at once. Without
+    # this the workers were simply abandoned on disconnect.
+    if _placement_queue is not None:
+        try:
+            client.loop.run_until_complete(
+                _placement_queue.shutdown(grace_seconds=3.0)
+            )
+        except Exception:
             pass
 
 
