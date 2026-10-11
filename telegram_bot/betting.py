@@ -9,9 +9,13 @@ from typing import Any, Dict, Literal, Optional, Tuple
 
 from .api import AsianOddsClient
 from .metrics import record_placement
-from .dry_run import synthetic_place_result, synthetic_placement_reference
+from .dry_run import (
+    is_synthetic_reference,
+    synthetic_place_result,
+    synthetic_placement_reference,
+)
 
-PlacementOutcome = Literal["accepted", "rejected", "pending", "timeout"]
+PlacementOutcome = Literal["accepted", "rejected", "pending", "timeout", "synthetic"]
 
 logger = logging.getLogger(__name__)
 
@@ -507,6 +511,9 @@ def wait_for_bet_acceptance(
     bet still in transit. The list is deliberately *fresh* (uncached) here, and
     the duplicate guard keeps using its own uncached read -- a stale list would
     hide a just-placed bet (F31).
+
+    A synthetic (dry-run) reference short-circuits to ``"synthetic"`` after one
+    targeted lookup; see the branch below (plan §1.1).
     """
     ref = (placement_reference or "").strip()
     if not ref:
@@ -516,6 +523,16 @@ def wait_for_bet_acceptance(
     if max_wait <= 0.0:
         # A zero or negative wait must not touch the network at all.
         return "timeout", None
+
+    if is_synthetic_reference(ref):
+        # Plan §1.1: a dry-run placement returns a synthetic reference. The poll
+        # must still run -- it is what proves the placement path works -- but the
+        # reference can never land on the bookmaker, so "not found" is the
+        # expected outcome, not an error. Issue exactly one targeted lookup (so a
+        # broken endpoint still surfaces) and report the synthetic outcome
+        # instead of walking the poll until the deadline.
+        _reference_lookup(client, ref)
+        return "synthetic", None
 
     deadline = time.monotonic() + max_wait
     interval = max(1.0, float(poll_interval_seconds))

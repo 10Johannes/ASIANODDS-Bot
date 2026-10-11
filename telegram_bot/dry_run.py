@@ -39,6 +39,7 @@ __all__ = [
     "DecisionRecord",
     "DecisionLog",
     "dry_run_enabled",
+    "is_synthetic_reference",
     "is_synthetic_result",
     "should_suppress_state",
     "synthetic_place_result",
@@ -165,6 +166,16 @@ def synthetic_place_result(
     }
 
 
+def is_synthetic_reference(reference: Any) -> bool:
+    """True when *reference* carries this module's dry-run prefix.
+
+    A real AsianOdds reference is a GUID, so ``DRYRUN-`` cannot collide. The
+    acceptance poll (plan section 1.1) keys off this: a dry-run placement's
+    reference can never land on the bookmaker, so its lookup is expected to 404.
+    """
+    return str(reference or "").startswith(_SYNTHETIC_PREFIX)
+
+
 def is_synthetic_result(result: Any) -> bool:
     """True only for results this module produced.
 
@@ -184,8 +195,7 @@ def is_synthetic_result(result: Any) -> bool:
     records = placements if isinstance(placements, list) else [placements]
     for record in records:
         if isinstance(record, dict):
-            ref = str(record.get("BetPlacementReference") or "")
-            if ref.startswith(_SYNTHETIC_PREFIX):
+            if is_synthetic_reference(record.get("BetPlacementReference")):
                 return True
     return False
 

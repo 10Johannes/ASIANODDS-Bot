@@ -253,6 +253,73 @@ class TestAcceptanceClassification:
         assert outcome == "timeout"
 
 
+class TestSyntheticDryRunReference:
+    """Plan section 1.1: dry-run must still poll the synthetic reference.
+
+    A dry-run placement returns a ``DRYRUN-`` reference. It can never land on the
+    bookmaker, so the old behaviour -- walk the poll until the 90s deadline and
+    report a timeout -- mislabelled the expected outcome as an error and stalled
+    the pipeline. The poll must still run (it is what proves the placement path
+    works), but exactly once, and then report the synthetic outcome.
+    """
+
+    REF = "DRYRUN-deadbeefdeadbeef"
+
+    def test_polled_once_then_reports_synthetic(self) -> None:
+        client = PollClient()
+        outcome, row = wait_for_bet_acceptance(
+            client, self.REF, poll_interval_seconds=5.0, max_wait_seconds=90.0
+        )
+        assert outcome == "synthetic"
+        assert row is None
+        # Exactly one targeted lookup -- the path is exercised...
+        assert client.reference_lookups == 1
+        # ...and no account-wide list download, since a synthetic reference can
+        # never appear in one.
+        assert client.list_fetches == 0
+
+    def test_lookup_failure_is_not_fatal_and_still_reports_synthetic(self, caplog) -> None:
+        # A broken endpoint must still be surfaced (the lookup is attempted and
+        # the failure logged), but it cannot turn the expected dry-run outcome
+        # into a hang.
+        client = PollClient(raise_on_reference=True)
+        with caplog.at_level("WARNING"):
+            outcome, row = wait_for_bet_acceptance(
+                client, self.REF, max_wait_seconds=90.0
+            )
+        assert outcome == "synthetic"
+        assert row is None
+        assert client.reference_lookups == 1
+        assert any("GetBetByReference" in r.message for r in caplog.records)
+
+    def test_zero_wait_still_touches_no_network(self) -> None:
+        # The "no network at all" contract wins over the synthetic shortcut.
+        client = PollClient()
+        outcome, row = wait_for_bet_acceptance(client, self.REF, max_wait_seconds=0.0)
+        assert outcome == "timeout"
+        assert row is None
+        assert client.requests == 0
+
+    def test_wrapper_routes_a_synthetic_result_to_the_synthetic_outcome(self) -> None:
+        """The real async wrapper must drive the synthetic path end to end."""
+        import asyncio
+
+        import telegram_bot.telegram_bot as tb
+        from telegram_bot.dry_run import synthetic_place_result
+
+        client = PollClient()
+        outcome, row = asyncio.run(
+            tb._poll_placement_acceptance(
+                client,
+                synthetic_place_result(),
+                {"place_confirm_max_wait_seconds": 90.0},
+            )
+        )
+        assert outcome == "synthetic"
+        assert row is None
+        assert client.reference_lookups == 1
+
+
 def _authed_client() -> AsianOddsClient:
     session = FakeSession()
     client = AsianOddsClient(

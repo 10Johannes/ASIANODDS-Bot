@@ -639,7 +639,6 @@ from .state import (
 from .dry_run import (
     DecisionRecord,
     dry_run_enabled,
-    is_synthetic_result,
 )
 from .metrics import (
     EventLoopStallMonitor,
@@ -1511,6 +1510,9 @@ class PlacementOutcomeReason(Enum):
     SKIPPED_BALANCE_UNKNOWN = "skipped_balance_unknown"
     FAILED_TRANSIENT = "failed_transient"
     UNKNOWN_TIMEOUT = "unknown_timeout"
+    # Dry-run only (plan section 1.1). Deliberately NOT final: a dry run must
+    # never mark a tip done, or a later real run would silently skip it.
+    SYNTHETIC_DRY_RUN = "synthetic_dry_run"
 
 
 _FINAL_PLACEMENT_OUTCOMES = frozenset(
@@ -1547,6 +1549,11 @@ def _placement_outcome_message(
     if reason is PlacementOutcomeReason.SKIPPED_BALANCE_UNKNOWN:
         return (
             "Skipped: account balance could not be determined; the bet was not sent."
+        )
+    if reason is PlacementOutcomeReason.SYNTHETIC_DRY_RUN:
+        return (
+            "Dry run: placement path exercised end to end; the synthetic "
+            "reference returned the expected 404 and no bet was placed."
         )
     if reason is PlacementOutcomeReason.UNKNOWN_TIMEOUT:
         return (
@@ -1721,6 +1728,21 @@ async def _submit_and_confirm_placement(
             continue
 
         outcome, bet_row = await _poll_placement_acceptance(client_api, result, cfg)
+
+        if outcome == "synthetic":
+            # Plan section 1.1: the expected outcome of a dry run. The placement
+            # path ran and the synthetic reference was looked up; its 404 is
+            # expected -- not a timeout and not a failure. Never final: the tip
+            # stays replayable (and dry-run suppresses the state write anyway).
+            reason_text = _placement_outcome_message(
+                PlacementOutcomeReason.SYNTHETIC_DRY_RUN
+            )
+            ref = extract_placement_reference(result) or "unknown"
+            await log_message(f"{reason_text} (reference: {ref})")
+            _finalize_placement_outcome(
+                resolved, chat, message_id, PlacementOutcomeReason.SYNTHETIC_DRY_RUN
+            )
+            return True
 
         if outcome == "accepted":
             msg = _format_place_message_ao(result, resolved)

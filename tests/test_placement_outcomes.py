@@ -436,6 +436,30 @@ class TestLadderOutcomes:
         assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "skipped_guard_unknown"
 
 
+class TestDryRunSyntheticOutcome:
+    def test_synthetic_outcome_is_replayable_and_not_a_failure(self, monkeypatch):
+        """Plan section 1.1: dry-run's expected outcome, not a timeout.
+
+        A dry-run placement carries a synthetic reference whose lookup is
+        expected to 404. That is the *expected* outcome of a dry run, so it must
+        not be reported as a failure. It is also NOT final: the tip stays
+        replayable (``bet_skip``, never ``bet_done``) so a later real run can
+        place it. (In live dry-run state writes are suppressed anyway; here the
+        classification itself is asserted.)
+        """
+        run = LadderRun(monkeypatch, poll_results=[("synthetic", None)])
+        assert run.run() is True
+        assert len(run.place_calls) == 1
+        text = "\n".join(run.sink)
+        assert "Dry run" in text
+        assert "expected 404" in text
+        assert "sent to the bookmaker" not in text
+        assert "Bet Failed" not in text
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "synthetic_dry_run"
+
+
 class TestImmediateBalance:
     def test_insufficient_balance_is_skipped_not_done(self, monkeypatch):
         run = ImmediateRun(monkeypatch, credit=1.0)

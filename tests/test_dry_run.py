@@ -32,6 +32,7 @@ from telegram_bot.dry_run import (
     DecisionLog,
     DecisionRecord,
     dry_run_enabled,
+    is_synthetic_reference,
     is_synthetic_result,
     should_suppress_state,
     synthetic_place_result,
@@ -281,6 +282,22 @@ class TestSyntheticMarkerIsUnforgeable:
         placements = synthetic_place_result()["Result"]["PlacementData"]
         assert isinstance(placements, list)
         assert isinstance(placements[0], dict)
+
+
+class TestIsSyntheticReference:
+    """Plan section 1.1: the acceptance poll keys off the reference prefix."""
+
+    def test_generated_reference_is_synthetic(self) -> None:
+        assert is_synthetic_reference(synthetic_placement_reference()) is True
+
+    @pytest.mark.parametrize(
+        "ref",
+        ["", None, "a1b2c3d4-1234-5678-9012-abcdef123456", "REF-1", "dryrun-x"],
+    )
+    def test_real_or_malformed_references_are_not_synthetic(self, ref: object) -> None:
+        # Case-sensitive and prefix-anchored: a real GUID cannot match, and a
+        # lowercase lookalike must not be mistaken for ours.
+        assert is_synthetic_reference(ref) is False
 
 
 class TestSyntheticResultIsStructurallyValid:
