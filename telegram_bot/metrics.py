@@ -45,6 +45,7 @@ __all__ = [
     "format_report",
     "get_metrics",
     "placement_samples",
+    "record_balance_undetermined",
     "record_placement",
     "record_request",
     "record_stall",
@@ -180,6 +181,10 @@ class RequestMetrics:
         # unreadable, and (since F43) that the bot forced itself into dry-run
         # rather than resume live betting on unverified stakes.
         self._config_load_failures = 0
+        # M19: balance gates that could not read the account balance. Target is
+        # ~zero. A non-zero value means the bet was skipped as "balance could
+        # not be determined" instead of being misdiagnosed as "Insufficient".
+        self._balance_undetermined = 0
 
     # -- recording -------------------------------------------------------
 
@@ -267,6 +272,20 @@ class RequestMetrics:
         except Exception:
             pass
 
+    def record_balance_undetermined(self) -> None:
+        """M19. A balance gate that could not determine the account balance.
+
+        Counted after the retries in ``_fetch_available_balance`` are exhausted.
+        The number is the honest signal that the balance path was *unknown*
+        rather than zero, and that the bet was skipped instead of abandoned
+        under a false "Insufficient balance".
+        """
+        try:
+            with self._lock:
+                self._balance_undetermined += 1
+        except Exception:
+            pass
+
     def record_stall(self, gap_ms: float, tick_ms: float = _STALL_TICK_SECONDS) -> None:
         """Record one tick gap (M3).
 
@@ -334,6 +353,7 @@ class RequestMetrics:
                     "bytes_out": total_bytes_out,
                     "state_writes": self._state_writes,
                     "config_load_failures": self._config_load_failures,
+                    "balance_undetermined": self._balance_undetermined,
                 },
                 "endpoints": dict(
                     sorted(endpoints.items(), key=lambda kv: -kv[1]["requests"])
@@ -360,6 +380,7 @@ class RequestMetrics:
             self._state_writes = 0
             self._unusable_placements = 0
             self._config_load_failures = 0
+            self._balance_undetermined = 0
             self._max_stall_ms = 0.0
             self._stall_samples = 0
             self._stall_tick_ms = _STALL_TICK_SECONDS * 1000
@@ -450,6 +471,14 @@ def record_config_load_failure() -> None:
     """M23. Module-level so ``config.py`` needs no metrics import."""
     try:
         get_metrics().record_config_load_failure()
+    except Exception:
+        pass
+
+
+def record_balance_undetermined() -> None:
+    """M19. Module-level wrapper mirroring the other recorders."""
+    try:
+        get_metrics().record_balance_undetermined()
     except Exception:
         pass
 
@@ -655,6 +684,16 @@ def format_report(snap: Optional[Dict[str, Any]] = None) -> str:
             f"⚠️ CONFIG LOAD FAILURES: {config_failures} — config.json was "
             f"unreadable. Bets are suppressed (dry-run forced on) until it is "
             f"fixed. Run /showconfig and repair the file."
+        )
+        lines.append("")
+
+    # M19: target is ~zero. Non-zero means the balance could not be read and the
+    # bet was skipped as "unknown" rather than mislabelled "Insufficient".
+    if totals.get("balance_undetermined", 0):
+        lines.append(
+            f"⚠️ Balance undetermined (M19): {totals['balance_undetermined']} — "
+            f"account balance could not be read; those tips were skipped, not "
+            f"placed. Check the AsianOdds account endpoint."
         )
         lines.append("")
 

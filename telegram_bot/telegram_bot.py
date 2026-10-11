@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import logging
 import os
 import re
 import sys
@@ -15,6 +16,8 @@ from telethon import TelegramClient, events
 
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier
+
+logger = logging.getLogger(__name__)
 
 
 def _to_peer(identifier: Optional[str]):
@@ -163,6 +166,12 @@ def _is_main_channel(chat_identifier: str, main_channel: str) -> bool:
 # ---- Per-channel stake overrides (by channel name/title/username) ----
 _STAKE_OVERRIDE_KEYS = {"base_stake", "min_stake", "max_stake", "min_unit", "max_unit"}
 _CHANNEL_NAME_CACHE: dict[str, str] = {}
+
+# F37 (plan section 3.6): a balance lookup that fails is UNKNOWN, not zero.
+# Retry a few times before giving up so a single flaky call does not skip a bet;
+# the tests patch the backoff to 0.0 to stay fast.
+_BALANCE_CHECK_ATTEMPTS = 3
+_BALANCE_CHECK_BACKOFF_SECONDS = 1.0
 
 
 def _strip_accents(text: Optional[str]) -> str:
@@ -632,7 +641,11 @@ from .dry_run import (
     dry_run_enabled,
     is_synthetic_result,
 )
-from .metrics import EventLoopStallMonitor, format_report as format_metrics_report
+from .metrics import (
+    EventLoopStallMonitor,
+    format_report as format_metrics_report,
+    record_balance_undetermined,
+)
 
 
 # Tracks bet_signatures currently being retried in background tasks
@@ -1495,6 +1508,7 @@ class PlacementOutcomeReason(Enum):
     SKIPPED_NO_LINE = "skipped_no_fresh_line"
     SKIPPED_GUARD = "skipped_guard_unknown"
     SKIPPED_BALANCE = "skipped_insufficient_balance"
+    SKIPPED_BALANCE_UNKNOWN = "skipped_balance_unknown"
     FAILED_TRANSIENT = "failed_transient"
     UNKNOWN_TIMEOUT = "unknown_timeout"
 
@@ -1530,6 +1544,10 @@ def _placement_outcome_message(
         )
     if reason is PlacementOutcomeReason.SKIPPED_BALANCE:
         return "Skipped: balance gate did not pass; the bet was not sent."
+    if reason is PlacementOutcomeReason.SKIPPED_BALANCE_UNKNOWN:
+        return (
+            "Skipped: account balance could not be determined; the bet was not sent."
+        )
     if reason is PlacementOutcomeReason.UNKNOWN_TIMEOUT:
         return (
             "Bet was sent to the bookmaker but was not accepted in time; "
@@ -1730,9 +1748,17 @@ async def _submit_and_confirm_placement(
         if outcome == "timeout":
             # The bet may have actually been accepted even though confirmation timed out.
             # Never re-place while the prior attempt's reference shows it landed.
-            _timeout_guard = await asyncio.to_thread(
-                _last_attempt_already_placed, client_api, resolved
-            )
+            if not resolved.get("_last_placement_reference"):
+                # F40: the attempt was submitted (we are past is_bet_submitted_ao)
+                # but its reference could not be extracted, so we cannot verify
+                # whether it landed. That is UNKNOWN -- never CLEAR. Let
+                # fail_closed_on_unknown_guard decide; the shipped policy (true)
+                # refuses to re-place.
+                _timeout_guard = GuardResult.UNKNOWN
+            else:
+                _timeout_guard = await asyncio.to_thread(
+                    _last_attempt_already_placed, client_api, resolved
+                )
             if guard_blocks(_timeout_guard, cfg):
                 if _timeout_guard is GuardResult.UNKNOWN:
                     # F34/F35: an unconfirmable reference is NOT "done" and must
@@ -1896,13 +1922,33 @@ def _renew_unique_request_id(bet_info: Dict[str, Any]) -> None:
 
 
 def _store_placement_reference(resolved: Dict[str, Any], result: Optional[Dict[str, Any]]) -> None:
-    """Remember the BetPlacementReference of the latest PlaceBet attempt (used to avoid re-placing)."""
+    """Remember the BetPlacementReference of the latest PlaceBet attempt (used to avoid re-placing).
+
+    F40: the reference is the only thing that lets the timeout guard prove a
+    prior attempt landed. ``extract_placement_reference`` reads a response shape
+    that may not match the real API, so a failure here silently disables the one
+    fail-closed guard. Never swallow it -- log loudly instead.
+    """
     try:
         ref = extract_placement_reference(result)
-        if ref:
-            resolved["_last_placement_reference"] = ref
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.error(
+            "Could not extract the placement reference from the PlaceBet result "
+            "(%s: %s); the timeout re-place guard cannot verify this attempt.",
+            type(exc).__name__,
+            exc,
+        )
+        return
+    if ref:
+        resolved["_last_placement_reference"] = ref
+        return
+    if result and is_bet_submitted_ao(result):
+        # The book accepted the request but returned no reference: the exact
+        # silent case F40 exists for.
+        logger.error(
+            "PlaceBet reported success but carried no placement reference; the "
+            "timeout re-place guard cannot verify this attempt."
+        )
 
 
 def _last_attempt_already_placed(client_api: AsianOddsClient, resolved: Dict[str, Any]) -> GuardResult:
@@ -1917,8 +1963,11 @@ def _last_attempt_already_placed(client_api: AsianOddsClient, resolved: Dict[str
     """
     ref = resolved.get("_last_placement_reference")
     if not ref:
-        # No prior attempt to check. Whether this should be UNKNOWN (F40) is
-        # decided by section 3.5; here it stays CLEAR to keep section 3.2 scoped.
+        # No prior attempt's reference to check. This is reached by the
+        # pre-placement double-place guard, where "no reference" genuinely means
+        # "nothing attempted yet", so it stays CLEAR. The timeout branch (the one
+        # path where an attempt definitely happened) handles the missing
+        # reference itself and maps it to UNKNOWN (F40).
         return GuardResult.CLEAR
     lookup = getattr(client_api, "get_bet_by_reference_result", None)
     try:
@@ -2033,6 +2082,41 @@ def _format_failed_bet_message(
         )
 
     return "\n".join(msg_parts)
+
+
+async def _fetch_available_balance(
+    client_api: AsianOddsClient, cfg: Dict[str, Any]
+) -> Optional[float]:
+    """Return available account credit, or ``None`` if it cannot be determined.
+
+    F37 (plan section 3.6): a failed ``GetAccountSummary`` used to be caught and
+    coerced to ``0.0``, which reads as *"Insufficient balance"* and abandons a
+    retry that a healthy account would have passed. A lookup that fails is
+    **unknown**, not zero. Retry a few times with backoff, then return ``None``
+    so the caller can report "balance could not be determined" and skip (M19)
+    instead of misdiagnosing the bet.
+    """
+    attempts = max(1, int(_BALANCE_CHECK_ATTEMPTS))
+    backoff = max(0.0, float(_BALANCE_CHECK_BACKOFF_SECONDS))
+    last_exc: Optional[BaseException] = None
+    for attempt in range(attempts):
+        try:
+            balance_data = await asyncio.to_thread(client_api.get_account_summary)
+            return float(
+                parse_account_summary_fields(balance_data.get("Result", {}))["credit"]
+            )
+        except Exception as exc:  # any failure means "unknown", never zero
+            last_exc = exc
+            if attempt < attempts - 1 and backoff > 0:
+                await asyncio.sleep(backoff)
+    logger.error(
+        "Could not determine the account balance after %d attempt(s): %s: %s",
+        attempts,
+        type(last_exc).__name__ if last_exc is not None else "Exception",
+        last_exc,
+    )
+    record_balance_undetermined()
+    return None
 
 
 async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, Any], cfg: Dict[str, Any], chat: Optional[str], message_id: Optional[int], original_message: Optional[str] = None, first_reason: Optional[str] = None) -> None:
@@ -2156,15 +2240,30 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
                 pass
 
             # Balance check before retrying bet placement
-            try:
-                balance_data = await asyncio.to_thread(client_api.get_account_summary)
-                available = parse_account_summary_fields(balance_data.get("Result", {}))["credit"]
-            except Exception:
-                available = 0.0
-
+            available = await _fetch_available_balance(client_api, cfg)
             stake_required = float(resolved.get("stake", 0.0))
-            min_stake_allowed = float(cfg.get("min_stake", 0.0))
+            reserve_floor = float(cfg.get("min_remaining_balance", 0.0) or 0.0)
 
+            if available is None:
+                # F37: an unreadable balance is unknown, not zero -- never call it
+                # "Insufficient" and never silently abandon the retry.
+                await log_message(
+                    _format_failed_bet_message(
+                        resolved,
+                        reason=(
+                            "Account balance could not be determined; skipping "
+                            "rather than treating it as 0.00."
+                        ),
+                    )
+                )
+                _finalize_placement_outcome(
+                    resolved,
+                    chat,
+                    message_id,
+                    PlacementOutcomeReason.SKIPPED_BALANCE_UNKNOWN,
+                    detail="balance could not be determined",
+                )
+                return
             if available < stake_required:
                 await log_message(
                     _format_failed_bet_message(
@@ -2180,11 +2279,14 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
                     detail="insufficient balance",
                 )
                 return
-            if (available - stake_required) < min_stake_allowed:
+            if (available - stake_required) < reserve_floor:
                 await log_message(
                     _format_failed_bet_message(
                         resolved,
-                        reason=f"Remaining balance would drop below min_stake ({min_stake_allowed}).",
+                        reason=(
+                            "Remaining balance would drop below "
+                            f"min_remaining_balance ({reserve_floor})."
+                        ),
                     )
                 )
                 _finalize_placement_outcome(
@@ -2192,7 +2294,7 @@ async def _retry_bet_placement(client_api: AsianOddsClient, resolved: Dict[str, 
                     chat,
                     message_id,
                     PlacementOutcomeReason.SKIPPED_BALANCE,
-                    detail="balance reserve below min_stake",
+                    detail="balance reserve below min_remaining_balance",
                 )
                 return
 
@@ -2307,15 +2409,29 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
 
     try:
         # Balance check before placing the bet
-        try:
-            balance_data = await asyncio.to_thread(client_api.get_account_summary)
-            available = parse_account_summary_fields(balance_data.get("Result", {}))["credit"]
-        except Exception:
-            available = 0.0
-
+        available = await _fetch_available_balance(client_api, cfg)
         stake_required = float(resolved.get("stake", 0.0))
-        min_stake_allowed = float(cfg.get("min_stake", 0.0))
+        reserve_floor = float(cfg.get("min_remaining_balance", 0.0) or 0.0)
 
+        if available is None:
+            # F37: an unreadable balance is unknown, not zero.
+            await log_message(
+                _format_failed_bet_message(
+                    resolved,
+                    reason=(
+                        "Account balance could not be determined; skipping "
+                        "rather than treating it as 0.00."
+                    ),
+                )
+            )
+            _finalize_placement_outcome(
+                resolved,
+                chat,
+                message_id,
+                PlacementOutcomeReason.SKIPPED_BALANCE_UNKNOWN,
+                detail="balance could not be determined",
+            )
+            return
         if available < stake_required:
             await log_message(
                 _format_failed_bet_message(
@@ -2331,11 +2447,14 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
                 detail="insufficient balance",
             )
             return
-        if (available - stake_required) < min_stake_allowed:
+        if (available - stake_required) < reserve_floor:
             await log_message(
                 _format_failed_bet_message(
                     resolved,
-                    reason=f"Remaining balance would drop below min_stake ({min_stake_allowed}).",
+                    reason=(
+                        "Remaining balance would drop below "
+                        f"min_remaining_balance ({reserve_floor})."
+                    ),
                 )
             )
             _finalize_placement_outcome(
@@ -2343,7 +2462,7 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
                 chat,
                 message_id,
                 PlacementOutcomeReason.SKIPPED_BALANCE,
-                detail="balance reserve below min_stake",
+                detail="balance reserve below min_remaining_balance",
             )
             return
 

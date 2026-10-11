@@ -67,6 +67,7 @@ The bot uses `config.json` for betting configuration. A default configuration is
     "max_stake": 20,
     "min_unit": 0.5,
     "max_unit": 2,
+    "min_remaining_balance": 0,
     "channel_settings": {
         "@somechannel": { "base_stake": 10, "max_stake": 50 },
         "Some Channel Title": { "base_stake": 7.5, "min_unit": 1, "max_unit": 3 },
@@ -245,6 +246,7 @@ PS3838-Bot/
 - `max_stake`: Maximum allowed stake
 - `min_unit`: Minimum unit multiplier
 - `max_unit`: Maximum unit multiplier
+- `min_remaining_balance`: Minimum account credit that must remain **after** a bet is placed (a reserve floor, default `0.0` = disabled). Distinct from `min_stake`, which is the minimum size of a single bet.
 - `odds_tolerance`: Allowed difference between tip odds and API odds
 - `allow_tennis`: Enable/disable Tennis betting
 - `allow_soccer`: Enable/disable Soccer/Football betting

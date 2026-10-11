@@ -119,6 +119,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # measured; fault injection: 5/5 UNKNOWNs skipped when on, 0 fail-open).
     # See validation.guard_blocks.
     "fail_closed_on_unknown_guard": True,
+    # F38 (plan section 3.6): minimum account credit that must remain AFTER a bet
+    # is placed. This is a RESERVE floor, distinct from `min_stake` (the minimum
+    # size of a single bet). Historically the reserve check reused `min_stake`,
+    # so raising the stake floor silently changed the reserve too. Default 0.0
+    # disables the reserve check (behaviour-preserving until an operator opts in).
+    "min_remaining_balance": 0.0,
     # Tipster-specific settings
     "tipster_settings": {
         "default": {
@@ -333,6 +339,15 @@ def load_config() -> Dict[str, Any]:
     if gmo < 0:
         gmo = 0.0
     merged["global_min_odds"] = gmo
+
+    # F38: the reserve floor is its own setting, not min_stake.
+    try:
+        mrb = float(merged.get("min_remaining_balance", DEFAULT_CONFIG["min_remaining_balance"]))
+    except Exception:
+        mrb = float(DEFAULT_CONFIG["min_remaining_balance"])
+    if mrb < 0:
+        mrb = 0.0
+    merged["min_remaining_balance"] = mrb
 
     # Fail closed when the file could not be trusted (F43).
     #

@@ -132,6 +132,8 @@ class LadderRun:
         place_effects: Optional[List[Any]] = None,
         poll_results: Optional[List[tuple]] = None,
         guard_result: Any = GuardResult.CLEAR,
+        reference: Optional[str] = "REF-X",
+        real_reference_store: bool = False,
     ) -> None:
         self.sink: List[str] = []
         self.place_calls: List[Dict[str, Any]] = []
@@ -153,7 +155,13 @@ class LadderRun:
         patch.setattr(tb, "log_message", fake_log)
         patch.setattr(tb, "_refresh_line_before_retry", fake_refresh)
         patch.setattr(tb, "_renew_unique_request_id", lambda bet_info: None)
-        patch.setattr(tb, "_store_placement_reference", lambda resolved, result: None)
+        # The stored reference is what the timeout guard looks up. Tests that
+        # assert a guard result (DUPLICATE/CLEAR) are modelling "a reference
+        # existed and the lookup returned X", so a reference is present by
+        # default (F40). Pass reference=None to model extraction failure.
+        self._reference = reference
+        if not real_reference_store:
+            patch.setattr(tb, "_store_placement_reference", lambda resolved, result: None)
 
         def fake_place(client, bet_info):
             self.place_calls.append(dict(bet_info))
@@ -205,10 +213,13 @@ class LadderRun:
         self.client = object()
 
     def run(self, resolved: Optional[Dict[str, Any]] = None, cfg: Optional[Dict[str, Any]] = None) -> bool:
+        target = resolved if resolved is not None else _resolved()
+        if self._reference is not None:
+            target["_last_placement_reference"] = self._reference
         return asyncio.run(
             tb._submit_and_confirm_placement(
                 self.client,
-                resolved if resolved is not None else _resolved(),
+                target,
                 cfg if cfg is not None else _cfg(),
                 CHAT,
                 MSG_ID,
@@ -391,6 +402,38 @@ class TestLadderOutcomes:
         assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
         assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
         assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "unknown_timeout"
+
+    def test_no_reference_no_replacement(self, monkeypatch):
+        """F40 regression: a submitted attempt whose placement reference could
+        not be extracted must NOT be re-placed.
+
+        Before the fix, ``_store_placement_reference`` swallowed the extraction
+        error, ``_last_placement_reference`` was never set, and the timeout
+        branch's guard read a missing reference as CLEAR -- so the ladder
+        re-placed on the next level, silently disabling the one fail-closed
+        guard. With the fix, a missing reference in the timeout branch is
+        UNKNOWN and the shipped policy (fail_closed_on_unknown_guard=true)
+        refuses to re-place.
+        """
+        run = LadderRun(
+            monkeypatch,
+            reference=None,
+            real_reference_store=True,
+            poll_results=[("timeout", None)],
+        )
+
+        def boom(_result):
+            raise RuntimeError("reference extraction failed")
+
+        monkeypatch.setattr(tb, "extract_placement_reference", boom)
+        assert run.run() is False
+        assert len(run.place_calls) == 1  # must not re-place without a reference
+        text = "\n".join(run.sink)
+        assert "outcome unknown" in text
+        assert "sent to the bookmaker" not in text
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "skipped_guard_unknown"
 
 
 class TestImmediateBalance:
