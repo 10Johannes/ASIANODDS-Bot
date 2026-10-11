@@ -4,9 +4,12 @@ import json
 import uuid
 import unicodedata
 import difflib
+import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional, Tuple
 from .config import SPORT_ID_FALLBACKS
+
+logger = logging.getLogger(__name__)
 
 _RUNTIME_API_SPORT_IDS: Dict[str, int] = {}
 
@@ -873,7 +876,7 @@ def parse_bet_message(
        (sport == "Basketball" and not config.get("allow_basketball", True)) or \
        (sport == "Rugby Union" and not allow_rugby_union_cfg) or \
        sport == "Other":
-        print(f"Ignored bet - sport not allowed: {sport}")
+        logger.warning("Ignored bet - sport not allowed: %s", sport)
         return None
 
     def _is_probable_matchup_line(line: str) -> bool:
@@ -1293,9 +1296,13 @@ def parse_bet_message(
     effective_min_odds = max(min_odds_message, global_min_odds)
 
     if effective_min_odds > 0 and odds < effective_min_odds:
-        print(
-            f"Odds too low (tip {odds} < required min {effective_min_odds}; "
-            f"message_min={min_odds_message}, global_min={global_min_odds}), ignored"
+        logger.warning(
+            "Odds too low (tip %s < required min %s; message_min=%s, "
+            "global_min=%s), ignored",
+            odds,
+            effective_min_odds,
+            min_odds_message,
+            global_min_odds,
         )
         return None
 
@@ -1375,7 +1382,7 @@ def parse_bet_message(
     sport_id = _api_sport_id(sport, api_ids_norm)
 
     if sport == "Rugby Union" and not sport_id:
-        print("Ignored bet - Rugby Union sportId not available in API sports list")
+        logger.warning("Ignored bet - Rugby Union sportId not available in API sports list")
         return None
 
     try:
@@ -1410,5 +1417,5 @@ def parse_bet_message(
         "match_date": _extract_match_date(message_text),
     }
 
-    print(json.dumps(bet_info, indent=4))
+    logger.debug("Parsed bet: %s", json.dumps(bet_info, indent=4))
     return bet_info
