@@ -84,8 +84,39 @@ def _normalize_channel_identifier(raw: str) -> str:
     return f"@{s}"
 
 
+# Resolve the default .env relative to the project root (like ``config.py`` and
+# ``state.py`` do), not the process working directory (F13). A cwd-relative
+# ``.env`` means the bot raises FileNotFoundError -- or silently reads a
+# different file -- when started from any directory other than the project root.
+_PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+
+
+def _resolve_env_path(env_value: Optional[str] = None) -> str:
+    """Decision point for the .env path, kept separate so it is testable.
+
+    An explicit ``ENV_FILE`` override is honoured verbatim; otherwise the file
+    lives at the project root, next to ``config.json`` and ``state.json``.
+    """
+    if env_value:
+        return env_value
+    return os.path.join(_PROJECT_ROOT, ".env")
+
+
+ENV_FILE = _resolve_env_path(os.getenv("ENV_FILE"))
+
+
+def env_file_path() -> str:
+    """Return the resolved .env path.
+
+    Read through a function (rather than importing the constant directly) so the
+    writer in ``telegram_bot.py`` and this reader can never point at different
+    files, and so tests can redirect both by patching ``ENV_FILE``.
+    """
+    return ENV_FILE
+
+
 def load_env() -> AppEnv:
-    env_path = os.path.join(os.getcwd(), '.env')
+    env_path = ENV_FILE
     if not os.path.exists(env_path):
         raise FileNotFoundError(f"❌ .env file not found at: {env_path}")
 

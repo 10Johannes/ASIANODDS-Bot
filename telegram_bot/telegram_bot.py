@@ -17,7 +17,7 @@ from telethon import TelegramClient, events
 
 from . import pending_store
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
-from .env import load_env, _normalize_channel_identifier
+from .env import load_env, _normalize_channel_identifier, env_file_path
 
 logger = logging.getLogger(__name__)
 
@@ -738,8 +738,12 @@ RESTART_REQUIRED_NOTICE = "\n\u26a0\ufe0f Restart bot to apply changes."
 
 
 def _update_env_file(key: str, value: str) -> bool:
-    """Update a key-value pair in the .env file."""
-    env_path = os.path.join(os.getcwd(), '.env')
+    """Update a key-value pair in the .env file.
+
+    Resolves the path the same way ``load_env`` does (project root, F13), so the
+    writer and the reader can never point at different files.
+    """
+    env_path = env_file_path()
     if not os.path.exists(env_path):
         return False
     
