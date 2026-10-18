@@ -37,10 +37,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       # requirements.lock, not requirements.txt. The lock is the recorded,
-      # fully-pinned set this suite was verified against; requirements.txt stays
-      # unpinned deliberately for the live Windows deployment. colorama is
-      # listed there as Windows-only but ships a universal wheel, so this
-      # resolves cleanly on Linux.
+      # fully-pinned set this suite was verified against; requirements.txt is the
+      # deployable, range-pinned set (F15) and is exercised by the separate
+      # `requirements` job below. colorama is listed there as Windows-only but
+      # ships a universal wheel, so this resolves cleanly on Linux.
       - name: Install pinned dependencies
         run: |
           python -m pip install --upgrade pip
@@ -80,6 +80,28 @@ jobs:
             git status --porcelain
             exit 1
           fi
+
+  requirements:
+    name: requirements.txt ranges resolve
+    runs-on: ubuntu-latest
+    # F15 (plan 7.1). The pytest guard asserts requirements.txt carries ranges;
+    # this job proves those ranges actually resolve and import on Linux, so a
+    # range that has gone stale fails the build instead of the deployment. It
+    # installs requirements.txt (the deployable set), not the lock.
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the declared dependency ranges
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Assert the direct dependencies import
+        run: python -c "import requests, dotenv, telethon, openpyxl"
 
   socket-guard:
     name: socket guard fires on CI

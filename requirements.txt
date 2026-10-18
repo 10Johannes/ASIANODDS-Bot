@@ -1,4 +1,16 @@
-requests
-python-dotenv
-telethon
-openpyxl
+# Direct runtime dependencies, pinned to a compatible range.
+#
+# F15 (plan 0.1 / 7.1): bare names let a `requests` or `telethon` major upgrade
+# arrive unannounced and untested. Both are version-sensitive here -- the
+# blocking-I/O behaviour (F1) and the urllib3 502 behaviour (F30) depend on the
+# installed versions. Each line therefore carries a lower bound at the version
+# this bot is deployed against and an exclusive major upper bound, so patch and
+# minor fixes may flow but a breaking major cannot.
+#
+# requirements.lock remains the exact, fully-pinned set the suite is verified
+# against, and is what CI installs. Do not "upgrade to latest" here: pin what is
+# deployed, then upgrade deliberately as its own change with its own tests.
+requests>=2.34,<3
+python-dotenv>=1.2,<2
+telethon>=1.45,<2
+openpyxl>=3.1,<4
