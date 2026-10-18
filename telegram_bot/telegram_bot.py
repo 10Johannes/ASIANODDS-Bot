@@ -719,6 +719,24 @@ def _extract_bets_for_export(payload: Optional[Dict[str, Any]]) -> list[Dict[str
     return bets
 
 
+# F8 (plan 7.2). The Telethon client's `chats=` list is fixed when it is
+# registered and `.env` is only read at startup, so the commands below cannot
+# take effect until the bot restarts. Rather than hot-reload them (which would
+# mean re-registering handlers mid-run), the restart requirement is stated
+# explicitly in every success reply via RESTART_REQUIRED_NOTICE and repeated in
+# /help, so an operator is never surprised that a change has not applied.
+# /showchannels is deliberately not in this set: it re-reads load_env() on
+# demand, which is the one place the current .env values surface live.
+RESTART_REQUIRED_COMMANDS = (
+    "/setchannel",
+    "/setforwarder",
+    "/setlistener",
+    "/catchup",
+    "/catchuplimit",
+)
+RESTART_REQUIRED_NOTICE = "\n\u26a0\ufe0f Restart bot to apply changes."
+
+
 def _update_env_file(key: str, value: str) -> bool:
     """Update a key-value pair in the .env file."""
     env_path = os.path.join(os.getcwd(), '.env')
@@ -3426,7 +3444,7 @@ def run() -> None:
                 else:
                     await event.reply("âš ï¸ Usage: /catchup <on|off>")
                     return
-                await event.reply(msg + "\nâš ï¸ Restart bot to apply changes.")
+                await event.reply(msg + RESTART_REQUIRED_NOTICE)
                 return
 
             elif cmd == "/catchuplimit" and len(parts) > 1:
@@ -3436,7 +3454,7 @@ def run() -> None:
                         await event.reply("âš ï¸ Limit must be non-negative.")
                         return
                     ok = _update_env_file("CATCH_UP_LIMIT", str(limit))
-                    await event.reply(f"âœ… Catch-up limit set to {limit}.\nâš ï¸ Restart bot to apply changes.")
+                    await event.reply(f"âœ… Catch-up limit set to {limit}." + RESTART_REQUIRED_NOTICE)
                 except ValueError:
                     await event.reply("âš ï¸ Usage: /catchuplimit <number>")
                 return
@@ -4096,7 +4114,7 @@ def run() -> None:
                 # Allow clearing with keywords: none, blank, clear, or empty
                 if raw_forwarders.lower() in ["none", "blank", "clear", ""]:
                     forwarders: list[str] = []
-                    message = "âœ… Forwarder channels cleared (set to blank)\nâš ï¸ Restart bot to apply changes."
+                    message = "âœ… Forwarder channels cleared (set to blank)" + RESTART_REQUIRED_NOTICE
                 else:
                     parsed = [_normalize_channel_identifier(ch) for ch in re.split(r"[,\s]+", raw_forwarders) if ch.strip()]
                     forwarders = []
@@ -4105,7 +4123,7 @@ def run() -> None:
                             continue
                         if ch not in forwarders:
                             forwarders.append(ch)
-                    message = f"âœ… Forwarder channels set to: {', '.join(forwarders)}\nâš ï¸ Restart bot to apply changes."
+                    message = f"âœ… Forwarder channels set to: {', '.join(forwarders)}" + RESTART_REQUIRED_NOTICE
 
                 forwarders_value = ",".join(forwarders)
                 # Write new multi-forwarder env var; keep legacy FORWARDER_CHANNEL in sync with the first value for backwards compatibility
@@ -4123,7 +4141,7 @@ def run() -> None:
                 # Allow clearing with keywords: none, blank, clear, or empty
                 if raw_listeners.lower() in ["none", "blank", "clear", ""]:
                     listeners: list[str] = []
-                    message = "âœ… Listener channels cleared (set to blank)\nâš ï¸ Restart bot to apply changes."
+                    message = "âœ… Listener channels cleared (set to blank)" + RESTART_REQUIRED_NOTICE
                 else:
                     parsed = [_normalize_channel_identifier(ch) for ch in re.split(r"[,\s]+", raw_listeners) if ch.strip()]
                     listeners = []
@@ -4132,7 +4150,7 @@ def run() -> None:
                             continue
                         if ch not in listeners:
                             listeners.append(ch)
-                    message = f"âœ… Listener channels set to: {', '.join(listeners)}\nâš ï¸ Restart bot to apply changes."
+                    message = f"âœ… Listener channels set to: {', '.join(listeners)}" + RESTART_REQUIRED_NOTICE
 
                 listeners_value = ",".join(listeners)
                 # Write new multi-listener env var; keep legacy LISTENER_CHANNEL in sync with the first value for backwards compatibility
@@ -4151,14 +4169,14 @@ def run() -> None:
                     # Allow clearing with keywords: none, blank, clear, or empty
                     if main_channel in ["none", "blank", "clear", ""]:
                         main_channel = ""
-                        message = "âœ… Main channel cleared (set to blank)\nâš ï¸ Restart bot to apply changes."
+                        message = "âœ… Main channel cleared (set to blank)" + RESTART_REQUIRED_NOTICE
                     else:
                         # Use original value if not a clearing keyword
                         main_channel = parts[1]
-                        message = f"âœ… Main channel set to: {main_channel}\nâš ï¸ Restart bot to apply changes."
+                        message = f"âœ… Main channel set to: {main_channel}" + RESTART_REQUIRED_NOTICE
                 else:
                     main_channel = ""
-                    message = "âœ… Main channel cleared (set to blank)\nâš ï¸ Restart bot to apply changes."
+                    message = "âœ… Main channel cleared (set to blank)" + RESTART_REQUIRED_NOTICE
                 
                 if _update_env_file("TELEGRAM_CHANNEL", main_channel):
                     await event.reply(message)
@@ -4597,7 +4615,9 @@ def _help_sections() -> list[str]:
             "ðŸ” `/retry <attempts> <minutes>` â€” Event/line resolve retry\n"
             "ðŸ”„ `/betretry <attempts> <minutes>` â€” Placement retry\n"
             "ðŸ”„ `/restart` â€” Restart bot\n\n"
-            "_Tip: adjust settings anytime to fine-tune your strategy._"
+            "_Tip: adjust settings anytime to fine-tune your strategy._\n"
+            "_Note: `/setchannel`, `/setforwarder`, `/setlistener`, `/catchup` and "
+            "`/catchuplimit` write `.env` and require a bot restart to take effect._"
         ),
     ]
 
