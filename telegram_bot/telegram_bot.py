@@ -3566,6 +3566,21 @@ def run() -> None:
                 lines.append(f"Gap between bets: {delay}s")
                 parallel = status_cfg.get("bet_queue_max_parallel", 1)
                 lines.append(f"Max parallel placements: {parallel}")
+                # F12: the feed mirror rests on undocumented cursor semantics;
+                # report its age/size so a silently-stalled mirror is visible.
+                try:
+                    import telegram_bot.feed_mirror as feed_mirror_mod
+
+                    health = feed_mirror_mod.mirror_health()
+                    age = health["age_seconds"]
+                    age_txt = "never" if age is None else f"{age:.0f}s ago"
+                    flag = "STALE" if health["stale"] else "fresh"
+                    lines.append(
+                        f"Feed mirror: {health['entries']} fixtures, "
+                        f"last refresh {age_txt} ({flag})"
+                    )
+                except Exception as exc:
+                    lines.append(f"Feed mirror: status unavailable ({exc})")
                 await event.reply("\n".join(lines), parse_mode="markdown")
                 return
 

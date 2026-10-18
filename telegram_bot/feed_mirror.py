@@ -35,6 +35,20 @@ DEFAULT_MARKET_TYPES = (0, 1, 2)  # Live, Today, Early
 # happen between cycles.
 DEFAULT_INTERVAL_SECONDS = 240.0
 
+# F12 (plan section 7.2): the 240s interval above is load-bearing but rests on
+# undocumented server cursor semantics, so the mirror's freshness is exposed as
+# a health signal (mirror_health) and asserted in /queuestatus. Two missed
+# cycles is the staleness line: one slow cycle (letting the cursor go stale can
+# take more than one poll) must not raise a false alarm, but if the mirror has
+# not been refreshed for longer than that, fixtures are silently ageing out and
+# tips are degrading into the retry path instead of resolving.
+MIRROR_STALE_AFTER_SECONDS = DEFAULT_INTERVAL_SECONDS * 2
+
+# Wall-clock of the last poll cycle that produced at least one successful
+# GetFeeds response. None means "never refreshed since start", which is treated
+# as stale until the first successful poll.
+_LAST_REFRESH_TS: Optional[float] = None
+
 
 def _entry_key(
     sports_type: int,
@@ -81,10 +95,39 @@ def total_entries() -> int:
         return len(_MIRROR)
 
 
+def _mark_refreshed(at: Optional[float] = None) -> None:
+    """Record that a poll cycle completed with at least one successful call."""
+    global _LAST_REFRESH_TS
+    with _LOCK:
+        _LAST_REFRESH_TS = time.time() if at is None else float(at)
+
+
+def mirror_health(now: Optional[float] = None) -> Dict[str, Any]:
+    """Return the mirror's freshness and size for a health check (F12).
+
+    ``stale`` is True when the mirror has never been refreshed or the last
+    successful refresh is older than ``MIRROR_STALE_AFTER_SECONDS``. ``now`` is
+    injectable so this is testable without sleeping.
+    """
+    now_ts = time.time() if now is None else float(now)
+    with _LOCK:
+        last = _LAST_REFRESH_TS
+        entries = len(_MIRROR)
+    age = None if last is None else now_ts - last
+    return {
+        "age_seconds": age,
+        "entries": entries,
+        "stale": age is None or age > MIRROR_STALE_AFTER_SECONDS,
+        "stale_after_seconds": MIRROR_STALE_AFTER_SECONDS,
+    }
+
+
 def clear() -> None:
     """Reset the mirror (used by tests and on forced refresh)."""
+    global _LAST_REFRESH_TS
     with _LOCK:
         _MIRROR.clear()
+        _LAST_REFRESH_TS = None
 
 
 def cleanup(max_age_hours: float = 6.0, *,
@@ -159,6 +202,7 @@ async def run_feed_maintenance(
         market_types = market_types or DEFAULT_MARKET_TYPES
 
         try:
+            refreshed = False
             for st in sports:
                 for mkt in market_types:
                     try:
@@ -167,8 +211,13 @@ async def run_feed_maintenance(
                             market_type_id=int(mkt),
                         )
                         merge_feeds(int(st), int(mkt), feeds_data)
+                        refreshed = True
                     except Exception as exc:
                         logger.warning("Feed mirror poll failed (sport %s, market %s): %s", st, mkt, exc)
+            if refreshed:
+                # F12: only a cycle that actually reached the API counts as fresh;
+                # a cycle where every call failed leaves the health signal stale.
+                _mark_refreshed()
             try:
                 cleanup()
             except Exception:
