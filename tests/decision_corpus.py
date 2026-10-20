@@ -18,6 +18,10 @@ socket:
 * ``resolve`` — the resolver's own decision functions in ``RESOLVE_CASES``:
   participant scoring/acceptance (one case per confidence band), league matching,
   and the ambiguous-candidate refusal.
+* ``e2e`` — the resolver's *search passes* end-to-end in ``E2E_CASES``: the real
+  ``resolve_event_and_line`` driven against a seeded feed mirror, capturing which
+  fixture was selected (or why none was). This is the part F21 collapses, so it
+  must be frozen here for F21 to be gated at all.
 
 ``place``/``confirm`` bookie-rejection and retry-ladder decisions are **not** here:
 they need the placement pipeline's fakes and belong to the §8.2 placement extraction,
@@ -34,6 +38,7 @@ Run: python -m pytest tests/test_refactor_invariance.py -q
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -44,7 +49,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from tests import corpus_spec as spec  # noqa: E402
-from telegram_bot import resolver  # noqa: E402
+from telegram_bot import feed_mirror, resolver  # noqa: E402
 from telegram_bot.config import DEFAULT_CONFIG  # noqa: E402
 from telegram_bot.dry_run import SKIP_REASONS, DecisionRecord  # noqa: E402
 from telegram_bot.parser import parse_bet_message  # noqa: E402
@@ -332,13 +337,175 @@ def resolve_decisions() -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# resolve stage, end-to-end (the search passes)
+# ---------------------------------------------------------------------------
+# The pure-function cases above pin the resolver's *choice* logic. They do not
+# exercise `resolve_event_and_line`'s search passes -- the per-market fetch, the
+# derivative/participant/live filters, the league filter and its unfiltered
+# fallback, the ambiguous refusal, and the tennis Sets/Games unit filter. That is
+# exactly the code F21 collapses, so it must be in the baseline or F21 is ungated.
+#
+# Each case seeds the real feed mirror and drives the real async resolver against
+# a client that raises if it is ever called (proving the mirror pre-empts the API).
+# The recorded decision is the *fixture selection*: which `gameId` was chosen, or
+# the reason nothing was. A selected fixture's downstream "no odds line" message is
+# deliberately not recorded -- it is not the decision under test.
+
+_E2E_CONFIG: Dict[str, Any] = {
+    "allow_live": True,
+    "allow_prematch": True,
+    "bettype_by_sport": {},
+}
+
+
+class _NoApiClient:
+    """The mirror must satisfy every lookup; a call here is a harness bug."""
+
+    async def get_feeds(self, **kwargs: Any) -> Dict[str, Any]:
+        raise AssertionError(f"get_feeds called despite the seeded mirror: {kwargs}")
+
+
+def _match_game(home: str, away: str, match_id: int, game_id: int, league: str,
+                live: int = 0) -> Dict[str, Any]:
+    return {
+        "MatchId": match_id,
+        "GameId": game_id,
+        "LeagueId": 10,
+        "LeagueName": league,
+        "IsLive": live,
+        "HomeTeam": {"Name": home},
+        "AwayTeam": {"Name": away},
+    }
+
+
+def _seed_mirror(sport_id: int, games: List[Dict[str, Any]]) -> None:
+    feed_mirror.clear()
+    for mkt in (0, 1, 2):
+        feed_mirror.merge_feeds(
+            sport_id, mkt, {"Result": {"Sports": [{"MatchGames": list(games)}]}}
+        )
+
+
+E2E_CASES: List[Dict[str, Any]] = [
+    {
+        "id": "E01",
+        "note": "two Inter clubs -> refuse rather than pick feed order",
+        "bet": {"home": "Inter", "away": "Juventus", "sportId": 1,
+                "market_type": "ML Match"},
+        "games": [_match_game("Inter Milan", "Juventus", 1, 101, "Serie A"),
+                  _match_game("Inter Miami", "Juventus", 2, 102, "MLS")],
+    },
+    {
+        "id": "E02",
+        "note": "single matching fixture is selected",
+        "bet": {"home": "Inter", "away": "Juventus", "sportId": 1,
+                "market_type": "ML Match"},
+        "games": [_match_game("Inter Milan", "Juventus", 1, 101, "Serie A")],
+    },
+    {
+        "id": "E03",
+        "note": "participants absent from the feed -> not listed",
+        "bet": {"home": "Inter", "away": "Juventus", "sportId": 1,
+                "market_type": "ML Match"},
+        "games": [_match_game("Roma", "Lazio", 1, 101, "Serie A")],
+    },
+    {
+        "id": "E04",
+        "note": "feed players in reversed order still match",
+        "bet": {"home": "Inter", "away": "Juventus", "sportId": 1,
+                "market_type": "ML Match"},
+        "games": [_match_game("Juventus", "Inter Milan", 1, 101, "Serie A")],
+    },
+    {
+        "id": "E05",
+        "note": "league mismatch: first pass skips, unfiltered fallback selects",
+        "bet": {"home": "Inter", "away": "Juventus", "sportId": 1,
+                "market_type": "ML Match", "title": "Serie A"},
+        "games": [_match_game("Inter Milan", "Juventus", 1, 101, "La Liga")],
+    },
+    {
+        "id": "E06",
+        "note": "league match on the first pass",
+        "bet": {"home": "Inter", "away": "Juventus", "sportId": 1,
+                "market_type": "ML Match", "title": "Serie A"},
+        "games": [_match_game("Inter Milan", "Juventus", 1, 101, "Serie A")],
+    },
+    {
+        "id": "E07",
+        "note": "tennis Sets preference selects the (Sets) row, not (Games)",
+        "bet": {"home": "Inter", "away": "Juventus", "sportId": 3,
+                "market_type": "ML Match", "preferred_resulting_unit": "sets"},
+        "games": [_match_game("Inter Milan (Sets)", "Juventus (Sets)", 1, 101, "ATP"),
+                  _match_game("Inter Milan (Games)", "Juventus (Games)", 2, 102, "ATP")],
+    },
+    {
+        "id": "E08",
+        "note": "prematch disabled: a prematch row is refused with the config reason",
+        "bet": {"home": "Inter", "away": "Juventus", "sportId": 1,
+                "market_type": "ML Match", "title": "Serie A"},
+        "games": [_match_game("Inter Milan", "Juventus", 1, 101, "Serie A", live=0)],
+        "config": {"allow_live": True, "allow_prematch": False, "bettype_by_sport": {}},
+    },
+]
+
+
+def _e2e_record(case: Dict[str, Any]) -> DecisionRecord:
+    bet = dict(case["bet"])
+    sport_id = int(bet.get("sportId", 1) or 1)
+    _seed_mirror(sport_id, case["games"])
+    try:
+        asyncio.run(
+            resolver.resolve_event_and_line(
+                _NoApiClient(), bet, case.get("config", _E2E_CONFIG), silent=True
+            )
+        )
+    finally:
+        feed_mirror.clear()
+
+    reason = bet.get("_skip_reason") or ""
+    record = DecisionRecord(tip_text=case["id"])
+    record.at_stage("resolve")
+    record.selection = bet.get("home")
+    record.market_type = bet.get("market_type")
+    if bet.get("gameId") is not None:
+        record.outcome = "PLACE"
+        record.game_id = bet.get("gameId")
+        record.reason = ""
+    else:
+        record.outcome = "SKIP"
+        record.reason = reason
+        if "Ambiguous" in reason or "not listed" in reason:
+            record.skip_reason = "SELECTION_UNMATCHED"
+        elif "not match the tip title" in reason:
+            record.skip_reason = "SELECTION_UNMATCHED"
+        else:
+            record.skip_reason = "RESOLVE_FAILED"
+    return record
+
+
+def e2e_decisions() -> List[Dict[str, Any]]:
+    return [
+        {
+            "case_id": f"e2e:{case['id']}",
+            "record": _e2e_record(case).to_dict(),
+        }
+        for case in E2E_CASES
+    ]
+
+
+# ---------------------------------------------------------------------------
 # assembly / comparison
 # ---------------------------------------------------------------------------
 
 
 def build_decisions() -> List[Dict[str, Any]]:
     """Every case's §1.2 record, deterministically ordered."""
-    decisions = parse_decisions() + guard_decisions() + resolve_decisions()
+    decisions = (
+        parse_decisions()
+        + guard_decisions()
+        + resolve_decisions()
+        + e2e_decisions()
+    )
     decisions.sort(key=lambda item: item["case_id"])
     return decisions
 
