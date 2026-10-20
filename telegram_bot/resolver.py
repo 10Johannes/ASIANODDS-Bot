@@ -810,6 +810,153 @@ def _get_odds_by_position(bookie_odds_str: str, position: int) -> Optional[tuple
     return None
 
 
+# --- F21: the search-pass filters, extracted so there is exactly one copy ---------
+#
+# `resolve_event_and_line` runs two search passes over the same mirror: a
+# league-filtered pass, then -- when the tip's title matches nothing -- an
+# unfiltered fallback. The candidate filter and the "collect the sibling rows for
+# the chosen fixture" step were copy-pasted between them, and the two copies had
+# already drifted (the fallback pass kept the tennis unit filter off). F21 collapses
+# them into the two functions below; the second pass is now visibly "same code,
+# filter off" via the `apply_*` arguments rather than a divergent copy.
+
+
+def _candidate_filter(
+    matches: List[Dict[str, Any]],
+    bet_info: Dict[str, Any],
+    *,
+    bet_title: Optional[str],
+    effective_allow_live: bool,
+    allow_prematch: bool,
+    is_qualifying_tip: bool,
+    allow_live_qualifying: bool,
+    apply_league_filter: bool,
+    apply_unit_filter: bool,
+    prematch_sets_skip_reason: bool,
+):
+    """Filter one market's mirror rows down to placement candidates.
+
+    Returns ``(candidates, players_seen_any, players_seen_wrong_league)``. The two
+    flags are the caller's skip-diagnosis inputs; the wrong-league flag can only be
+    set when ``apply_league_filter`` is true.
+
+    The three ``apply_*`` / ``prematch_*`` switches reproduce the historical
+    difference between the first pass (all filters on; prematch refusal leaves a
+    reason) and the fallback pass (unit and league filters off; a prematch refusal
+    is silent). Keeping them explicit is the point -- the divergence is now a
+    parameter, not a second body.
+    """
+    preferred_unit = (bet_info.get("preferred_resulting_unit") or "").strip().lower()
+    candidates: List[Dict[str, Any]] = []
+    players_seen_any = False
+    players_seen_wrong_league = False
+
+    for match in matches:
+        home_raw = match.get("HomeTeam", {}).get("Name", "")
+        away_raw = match.get("AwayTeam", {}).get("Name", "")
+        home_name = _strip_api_team_name(home_raw)
+        away_name = _strip_api_team_name(away_raw)
+        if _is_derivative_market_event(home_name, away_name):
+            continue
+
+        # Tennis: honour the (Sets)/(Games) preference when asked to.
+        if apply_unit_filter and preferred_unit in ("sets", "games"):
+            combined_raw = (home_raw + away_raw).lower()
+            if preferred_unit == "sets" and "(sets)" not in combined_raw:
+                continue
+            if preferred_unit == "games" and "(games)" not in combined_raw:
+                continue
+
+        # Participants must match; the tip may list them in the other order.
+        if not (
+            _participant_names_match(home_name, bet_info["home"])
+            and _participant_names_match(away_name, bet_info["away"])
+        ):
+            if not (
+                _participant_names_match(home_name, bet_info["away"])
+                and _participant_names_match(away_name, bet_info["home"])
+            ):
+                continue
+
+        players_seen_any = True
+
+        # League filter (only when the caller asked for it, and a title was given).
+        if (
+            apply_league_filter
+            and bet_title
+            and not _league_name_matches(bet_title, match.get("LeagueName", ""))
+        ):
+            players_seen_wrong_league = True
+            continue
+
+        is_live = match.get("IsLive", 0) == 1
+        if is_live and not effective_allow_live:
+            hint = ""
+            if is_qualifying_tip and not allow_live_qualifying:
+                hint = " (enable allow_live_qualifying in config.json for Roland-Garros qualies)"
+            elif is_qualifying_tip:
+                hint = " (set allow_live or allow_live_qualifying to true in config.json)"
+            bet_info["_skip_reason"] = (
+                "Match is live but live betting is disabled in config.json" + hint
+            )
+            continue
+        if not is_live and not allow_prematch:
+            if prematch_sets_skip_reason:
+                bet_info["_skip_reason"] = (
+                    "Match is prematch but allow_prematch is disabled in config.json"
+                )
+            continue
+
+        if match.get("MatchId") is None or match.get("LeagueId") is None:
+            continue
+
+        candidates.append(match)
+
+    return candidates, players_seen_any, players_seen_wrong_league
+
+
+def _collect_matching_games(
+    matches: List[Dict[str, Any]], bet_info: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """Every mirror row for the chosen fixture, preferring the tip's tennis unit.
+
+    Replaces the four near-identical ``_unit_matches``/``_players_match`` closures
+    (one pair per pass). Falls back to dropping the unit filter when it would
+    otherwise select nothing -- the same fallback both copies had.
+    """
+    preferred_unit = (bet_info.get("preferred_resulting_unit") or "").strip().lower()
+
+    def _unit_matches(m: Dict[str, Any]) -> bool:
+        home_n = m.get("HomeTeam", {}).get("Name", "")
+        away_n = m.get("AwayTeam", {}).get("Name", "")
+        combined = (home_n + away_n).lower()
+        if preferred_unit == "sets":
+            return "(sets)" in combined
+        if preferred_unit == "games":
+            return "(games)" in combined
+        return True
+
+    def _players_match(m: Dict[str, Any]) -> bool:
+        h = _strip_api_team_name(m.get("HomeTeam", {}).get("Name", ""))
+        a = _strip_api_team_name(m.get("AwayTeam", {}).get("Name", ""))
+        if (
+            _participant_names_match(h, bet_info["home"])
+            and _participant_names_match(a, bet_info["away"])
+        ):
+            return True
+        if (
+            _participant_names_match(h, bet_info["away"])
+            and _participant_names_match(a, bet_info["home"])
+        ):
+            return True
+        return False
+
+    matching = [m for m in matches if _players_match(m) and _unit_matches(m)]
+    if not matching:
+        matching = [m for m in matches if _players_match(m)]
+    return matching
+
+
 async def resolve_event_and_line(
     client: AsianOddsClient,
     bet_info: Dict[str, Any],
@@ -950,67 +1097,21 @@ async def resolve_event_and_line(
             # Search the accumulated mirror, not just this one (possibly delta) response.
             matches = feed_mirror.query_matches(sport_id, mkt_type)
 
-            preferred_unit = (bet_info.get("preferred_resulting_unit") or "").strip().lower()
-
             _skip_reason_before = bet_info.get("_skip_reason")
-            candidates: List[Dict[str, Any]] = []
-            for match in matches:
-                home_raw = match.get("HomeTeam", {}).get("Name", "")
-                away_raw = match.get("AwayTeam", {}).get("Name", "")
-                home_name = _strip_api_team_name(home_raw)
-                away_name = _strip_api_team_name(away_raw)
-                if _is_derivative_market_event(home_name, away_name):
-                    continue
-
-                # For tennis: filter by (Sets) or (Games) suffix in team name
-                if preferred_unit in ("sets", "games"):
-                    combined_raw = (home_raw + away_raw).lower()
-                    if preferred_unit == "sets" and "(sets)" not in combined_raw:
-                        continue
-                    if preferred_unit == "games" and "(games)" not in combined_raw:
-                        continue
-
-                league_name = match.get("LeagueName", "")
-
-                if not (
-                    _participant_names_match(home_name, bet_info["home"])
-                    and _participant_names_match(away_name, bet_info["away"])
-                ):
-                    # Try reversed order: tip might list players in different order than AO
-                    if not (
-                        _participant_names_match(home_name, bet_info["away"])
-                        and _participant_names_match(away_name, bet_info["home"])
-                    ):
-                        continue
-
-                players_seen_any = True
-
-                # League filter (if title provided)
-                if bet_title and not _league_name_matches(bet_title, league_name):
-                    players_seen_wrong_league = True
-                    continue
-
-                is_live = match.get("IsLive", 0) == 1
-                if is_live and not effective_allow_live:
-                    hint = ""
-                    if is_qualifying_tip and not allow_live_qualifying:
-                        hint = " (enable allow_live_qualifying in config.json for Roland-Garros qualies)"
-                    elif is_qualifying_tip:
-                        hint = " (set allow_live or allow_live_qualifying to true in config.json)"
-                    bet_info["_skip_reason"] = (
-                        "Match is live but live betting is disabled in config.json" + hint
-                    )
-                    continue
-                if not is_live and not allow_prematch:
-                    bet_info["_skip_reason"] = "Match is prematch but allow_prematch is disabled in config.json"
-                    continue
-
-                match_id = match.get("MatchId")
-                league_id_val = match.get("LeagueId")
-                if match_id is None or league_id_val is None:
-                    continue
-
-                candidates.append(match)
+            candidates, seen_any, seen_wrong = _candidate_filter(
+                matches,
+                bet_info,
+                bet_title=bet_title,
+                effective_allow_live=effective_allow_live,
+                allow_prematch=allow_prematch,
+                is_qualifying_tip=is_qualifying_tip,
+                allow_live_qualifying=allow_live_qualifying,
+                apply_league_filter=True,
+                apply_unit_filter=True,
+                prematch_sets_skip_reason=True,
+            )
+            players_seen_any = players_seen_any or seen_any
+            players_seen_wrong_league = players_seen_wrong_league or seen_wrong
 
             if game_id is None and candidates:
                 chosen, ambiguous = choose_unambiguous_match(candidates, bet_info)
@@ -1030,49 +1131,12 @@ async def resolve_event_and_line(
 
             if game_id is not None:
                 # Collect ALL games for this team matchup (may span multiple MatchIds
-                # since AsianOdds can split different bet types across MatchIds)
-                preferred_unit = (bet_info.get("preferred_resulting_unit") or "").strip().lower()
-                
-                def _unit_matches(m: Dict[str, Any]) -> bool:
-                    home_n = m.get("HomeTeam", {}).get("Name", "")
-                    away_n = m.get("AwayTeam", {}).get("Name", "")
-                    combined = (home_n + away_n).lower()
-                    if preferred_unit == "sets":
-                        return "(sets)" in combined
-                    elif preferred_unit == "games":
-                        return "(games)" in combined
-                    # No unit preference — exclude Sets/Games derivative entries
-                    # (they are tennis-specific; for soccer etc. neither suffix appears)
-                    return True
-                
-                def _players_match(m: Dict[str, Any]) -> bool:
-                    """Match players in either order (tip might list them differently from AO)."""
-                    h = _strip_api_team_name(m.get("HomeTeam", {}).get("Name", ""))
-                    a = _strip_api_team_name(m.get("AwayTeam", {}).get("Name", ""))
-                    if (_participant_names_match(h, bet_info["home"])
-                        and _participant_names_match(a, bet_info["away"])):
-                        return True
-                    if (_participant_names_match(h, bet_info["away"])
-                        and _participant_names_match(a, bet_info["home"])):
-                        return True
-                    return False
-                
-                matching_games = [
-                    m for m in matches
-                    if _players_match(m) and _unit_matches(m)
-                ]
-                
-                # Fallback: if unit filter returned nothing, try without it
-                if not matching_games:
-                    matching_games = [
-                        m for m in matches
-                        if _players_match(m)
-                    ]
-
-            if game_id is not None:
+                # since AsianOdds can split different bet types across MatchIds).
+                matching_games = _collect_matching_games(matches, bet_info)
                 break
 
-        # If not found with league filter, retry without it
+        # If not found with league filter, retry without it (F20 makes this
+        # fallback explicit and configurable; here it is the historical behaviour).
         if game_id is None and bet_title and not bet_info.get("_no_retry"):
             for mkt_type in market_types_to_check:
                 if not _mirror_has_teams(mkt_type):
@@ -1089,46 +1153,20 @@ async def resolve_event_and_line(
                 matches = feed_mirror.query_matches(sport_id, mkt_type)
 
                 _skip_reason_before = bet_info.get("_skip_reason")
-                candidates = []
-                for match in matches:
-                    home_name = _strip_api_team_name(match.get("HomeTeam", {}).get("Name", ""))
-                    away_name = _strip_api_team_name(match.get("AwayTeam", {}).get("Name", ""))
-                    if _is_derivative_market_event(home_name, away_name):
-                        continue
-
-                    if not (
-                        _participant_names_match(home_name, bet_info["home"])
-                        and _participant_names_match(away_name, bet_info["away"])
-                    ):
-                        # Try reversed order
-                        if not (
-                            _participant_names_match(home_name, bet_info["away"])
-                            and _participant_names_match(away_name, bet_info["home"])
-                        ):
-                            continue
-
-                    players_seen_any = True
-
-                    is_live = match.get("IsLive", 0) == 1
-                    if is_live and not effective_allow_live:
-                        hint = ""
-                        if is_qualifying_tip and not allow_live_qualifying:
-                            hint = " (enable allow_live_qualifying in config.json for Roland-Garros qualies)"
-                        elif is_qualifying_tip:
-                            hint = " (set allow_live or allow_live_qualifying to true in config.json)"
-                        bet_info["_skip_reason"] = (
-                            "Match is live but live betting is disabled in config.json" + hint
-                        )
-                        continue
-                    if not is_live and not allow_prematch:
-                        continue
-
-                    match_id = match.get("MatchId")
-                    league_id_val = match.get("LeagueId")
-                    if match_id is None or league_id_val is None:
-                        continue
-
-                    candidates.append(match)
+                candidates, seen_any, seen_wrong = _candidate_filter(
+                    matches,
+                    bet_info,
+                    bet_title=bet_title,
+                    effective_allow_live=effective_allow_live,
+                    allow_prematch=allow_prematch,
+                    is_qualifying_tip=is_qualifying_tip,
+                    allow_live_qualifying=allow_live_qualifying,
+                    apply_league_filter=False,
+                    apply_unit_filter=False,
+                    prematch_sets_skip_reason=False,
+                )
+                players_seen_any = players_seen_any or seen_any
+                players_seen_wrong_league = players_seen_wrong_league or seen_wrong
 
                 if game_id is None and candidates:
                     chosen, ambiguous = choose_unambiguous_match(candidates, bet_info)
@@ -1145,41 +1183,8 @@ async def resolve_event_and_line(
                         matched_match = chosen
 
                 if game_id is not None:
-                    preferred_unit = (bet_info.get("preferred_resulting_unit") or "").strip().lower()
-                    
-                    def _unit_matches_retry(m: Dict[str, Any]) -> bool:
-                        home_n = m.get("HomeTeam", {}).get("Name", "")
-                        away_n = m.get("AwayTeam", {}).get("Name", "")
-                        combined = (home_n + away_n).lower()
-                        if preferred_unit == "sets":
-                            return "(sets)" in combined
-                        elif preferred_unit == "games":
-                            return "(games)" in combined
-                        return True
-                    
-                    def _players_match_retry(m: Dict[str, Any]) -> bool:
-                        h = _strip_api_team_name(m.get("HomeTeam", {}).get("Name", ""))
-                        a = _strip_api_team_name(m.get("AwayTeam", {}).get("Name", ""))
-                        if (_participant_names_match(h, bet_info["home"])
-                            and _participant_names_match(a, bet_info["away"])):
-                            return True
-                        if (_participant_names_match(h, bet_info["away"])
-                            and _participant_names_match(a, bet_info["home"])):
-                            return True
-                        return False
-                    
-                    matching_games = [
-                        m for m in matches
-                        if _players_match_retry(m) and _unit_matches_retry(m)
-                    ]
-                    if not matching_games:
-                        matching_games = [
-                            m for m in matches
-                            if _players_match_retry(m)
-                        ]
-
-            if game_id is not None:
-                break
+                    matching_games = _collect_matching_games(matches, bet_info)
+                    break
 
         if game_id is None and bet_info.get("_skip_reason"):
             bet_info["_no_retry"] = True
