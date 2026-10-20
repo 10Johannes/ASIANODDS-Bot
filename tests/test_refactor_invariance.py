@@ -13,8 +13,16 @@ Three constructs in ``parser.py`` worked but were fragile under refactor:
 F23 is a pure refactor, so the assertion is *invariance, not behaviour change*:
 ``test_corpus_decisions_identical`` replays the whole corpus and compares each
 decision against the recorded characterisation, and the three AST checks stop
-the old idioms creeping back. (The full field-by-field §8.1 baseline harness,
-over ``fixtures/decisions/baseline.jsonl``, lands in order 25.)
+the old idioms creeping back.
+
+It also hosts the §8.1 refactor-invariance harness: ``build_decisions()`` (in
+``tests/decision_corpus.py``) replays the real offline decision path — parser over
+the tip corpus, duplicate guard over the duplicate corpus, and the resolver's own
+decision functions over ``RESOLVE_CASES`` — and
+``test_decisions_match_the_frozen_baseline`` compares every field of every record
+against ``fixtures/decisions/baseline.jsonl``. This is the safety net every Phase 7
+structural change (F11, F21) is gated on. The baseline is written only by
+``tests/record_decisions_baseline.py`` after a human reviews the diff.
 
 Run: python -m pytest tests/test_refactor_invariance.py -q
 """
@@ -28,6 +36,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir)))
 
 from tests import corpus_spec as spec  # noqa: E402
+from tests import decision_corpus  # noqa: E402
 from telegram_bot.config import DEFAULT_CONFIG  # noqa: E402
 from telegram_bot.parser import parse_bet_message  # noqa: E402
 
@@ -129,3 +138,49 @@ def test_corpus_decisions_identical():
     assert not drift, (
         "the F23 refactor changed parser decisions:\n  " + "\n  ".join(drift)
     )
+
+
+# ---------------------------------------------------------------------------
+# §8.1 — the refactor-invariance harness (Phase 7's gate)
+# ---------------------------------------------------------------------------
+
+
+def test_the_baseline_exists_and_is_not_empty():
+    """A missing/empty baseline would make the next test pass vacuously."""
+    baseline = decision_corpus.load_baseline()
+    assert baseline, (
+        f"no frozen decision baseline at {decision_corpus.BASELINE_PATH}; run "
+        "`python tests/record_decisions_baseline.py` and review the diff before "
+        "committing it"
+    )
+
+
+def test_build_is_deterministic_across_runs():
+    """§8.1: non-determinism (random ids, dict ordering) must not reach the diff.
+
+    ``decision_id`` is excluded, but a record that embedded a uuid or a reordered
+    guard dict in a compared field would make the gate fail on noise. Two builds
+    must therefore serialise identically.
+    """
+    first = decision_corpus.serialize(decision_corpus.build_decisions())
+    second = decision_corpus.serialize(decision_corpus.build_decisions())
+    assert first == second, "decision corpus is not reproducible run-to-run"
+
+
+def test_decisions_match_the_frozen_baseline():
+    """Every compared §1.2 field of every case must equal the frozen baseline.
+
+    This is the mechanical answer to "did this change any decision?" that Phase 7's
+    structural changes are gated on. Only ``COMPARED_FIELDS`` are diffed;
+    ``decision_id`` (random) and ``stage`` (allowed to move when a refactor
+    relocates where a decision is recorded) are excluded per §8.1.
+    """
+    problems = decision_corpus.compare_to_baseline()
+    assert not problems, (
+        "a decision changed versus fixtures/decisions/baseline.jsonl:\n  "
+        + "\n  ".join(problems)
+        + "\nIf the change is intended, fix it deliberately and re-baseline with "
+        "`python tests/record_decisions_baseline.py` after reviewing the diff; "
+        "never re-baseline just to silence this failure."
+    )
+
