@@ -1004,6 +1004,16 @@ async def resolve_event_and_line(
         except Exception:
             pass
 
+    # F20: the second pass below is the *unfiltered* fallback -- it resolves a tip
+    # whose title matched no feed league from the participants alone. That is
+    # deliberate (tipsters misname tournaments), but it silently defeats the league
+    # filter, so it is explicit and configurable, and it logs loudly when it fires.
+    allow_league_mismatch_fallback = True
+    if config:
+        allow_league_mismatch_fallback = bool(
+            config.get("allow_league_mismatch_fallback", True)
+        )
+
     # Search all market types; apply live/prematch policy after a match is found.
     # Prioritize based on config: skip disallowed market types to reduce API calls.
     market_types_to_check: list = []
@@ -1076,6 +1086,9 @@ async def resolve_event_and_line(
         market_type_id = None
         matched_match = None
         matching_games: List[Dict[str, Any]] = []
+        # F20: set only if the *unfiltered fallback* pass below is what resolved the
+        # fixture, so the loud warning cannot be triggered by an unrelated row.
+        league_fallback_used = False
 
         for mkt_type in market_types_to_check:
             # Mirror-first: only hit the API when the accumulated mirror cannot
@@ -1135,9 +1148,15 @@ async def resolve_event_and_line(
                 matching_games = _collect_matching_games(matches, bet_info)
                 break
 
-        # If not found with league filter, retry without it (F20 makes this
-        # fallback explicit and configurable; here it is the historical behaviour).
-        if game_id is None and bet_title and not bet_info.get("_no_retry"):
+        # If not found with league filter, retry without it (F20: explicit and
+        # configurable -- `allow_league_mismatch_fallback`, default on to preserve
+        # the historical behaviour; see the loud log when it fires, below).
+        if (
+            game_id is None
+            and bet_title
+            and allow_league_mismatch_fallback
+            and not bet_info.get("_no_retry")
+        ):
             for mkt_type in market_types_to_check:
                 if not _mirror_has_teams(mkt_type):
                     try:
@@ -1184,7 +1203,32 @@ async def resolve_event_and_line(
 
                 if game_id is not None:
                     matching_games = _collect_matching_games(matches, bet_info)
+                    # The unfiltered fallback is what resolved it -- flag it for the
+                    # loud warning below (F20).
+                    league_fallback_used = True
                     break
+
+        # F20: the fallback fired -- the league filter rejected every participant
+        # match, yet the unfiltered pass resolved one anyway. Surface it loudly; the
+        # `players_seen_wrong_league` flag used to reach only the failure message.
+        if game_id is not None and league_fallback_used:
+            logger.warning(
+                "League-mismatch fallback resolved the fixture: tip tournament %r "
+                "matched no feed league, but %r vs %r matched by participants "
+                "(gameId=%s); players_seen_wrong_league=%s",
+                bet_title,
+                bet_info.get("home"),
+                bet_info.get("away"),
+                game_id,
+                players_seen_wrong_league,
+            )
+            if not silent:
+                ctx = format_bet_context(bet_info)
+                ctx_part = f" {ctx}" if ctx else ""
+                await log_message(
+                    "⚠️ League fallback used: the tip's tournament matched no feed "
+                    "league; resolved by participants only." + ctx_part
+                )
 
         if game_id is None and bet_info.get("_skip_reason"):
             bet_info["_no_retry"] = True

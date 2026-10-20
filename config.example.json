@@ -17,6 +17,7 @@
   "allow_prematch": true,
   "allow_live": true,
   "allow_live_qualifying": true,
+  "allow_league_mismatch_fallback": true,
   "bettype_by_sport": {},
   "retry_attempts": 3,
   "retry_interval_minutes": 2.0,

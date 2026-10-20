@@ -276,6 +276,8 @@ default values are in the versioned `config.example.json`.
 - `allow_basketball`: Enable/disable Basketball betting
 - `allow_prematch`: Enable/disable pre-match bets (default: true)
 - `allow_live`: Enable/disable live bets (default: true)
+- `allow_live_qualifying`: Allow live bets for qualifying draws (e.g. Roland-Garros qualies) even when `allow_live` is false (default: true)
+- `allow_league_mismatch_fallback`: When the tip's tournament name matches no feed league, still resolve the fixture from its participants alone (default: true). Tipsters misname competitions often, so this is on by default — but it defeats the league filter, so a loud warning is logged whenever it fires. Set to `false` to make a wrong-league tip skip instead.
 - `retry_attempts`: Number of retry attempts for event resolution
 - `retry_interval_minutes`: Minutes between retries
 - `place_result_retry_attempts`: Number of retry attempts for bet placement

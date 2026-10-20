@@ -62,6 +62,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "allow_live": True,     # allow live bets (liveStatus 1 or 2, status O)
     # Allow live bets for qualifying draws (e.g. Roland-Garros qualies) even when allow_live is false.
     "allow_live_qualifying": True,
+    # F20: when the tip's tournament name matches no feed league, the resolver's
+    # second, unfiltered pass may still resolve the fixture from its participants
+    # alone. Tipsters misname competitions constantly, so this is on by default --
+    # but it silently defeats the league filter, so it is now explicit here and
+    # fires loudly in the log. Set false to make a wrong-league tip skip.
+    "allow_league_mismatch_fallback": True,
     # Optional per-sport overrides for bet type preference.
     # Keys: "tennis" | "soccer" | "basketball" | "rugby_union"
     # Values: "prematch" | "live" | "both"
@@ -295,6 +301,10 @@ def load_config() -> Dict[str, Any]:
         merged.get("allow_live_qualifying", DEFAULT_CONFIG["allow_live_qualifying"]),
         DEFAULT_CONFIG["allow_live_qualifying"],
     )
+    merged["allow_league_mismatch_fallback"] = _coerce_bool(
+        merged.get("allow_league_mismatch_fallback", DEFAULT_CONFIG["allow_league_mismatch_fallback"]),
+        DEFAULT_CONFIG["allow_league_mismatch_fallback"],
+    )
 
     # Normalize per-sport bet-type overrides.
     merged["bettype_by_sport"] = _normalize_bettype_by_sport(merged.get("bettype_by_sport"))
@@ -413,6 +423,10 @@ def save_config(cfg: Dict[str, Any]) -> None:
     cfg["allow_live_qualifying"] = _coerce_bool(
         cfg.get("allow_live_qualifying", DEFAULT_CONFIG["allow_live_qualifying"]),
         DEFAULT_CONFIG["allow_live_qualifying"],
+    )
+    cfg["allow_league_mismatch_fallback"] = _coerce_bool(
+        cfg.get("allow_league_mismatch_fallback", DEFAULT_CONFIG["allow_league_mismatch_fallback"]),
+        DEFAULT_CONFIG["allow_league_mismatch_fallback"],
     )
     cfg["bettype_by_sport"] = _normalize_bettype_by_sport(cfg.get("bettype_by_sport"))
     
