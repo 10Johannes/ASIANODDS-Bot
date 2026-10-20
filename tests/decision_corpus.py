@@ -446,6 +446,22 @@ E2E_CASES: List[Dict[str, Any]] = [
         "games": [_match_game("Inter Milan", "Juventus", 1, 101, "Serie A", live=0)],
         "config": {"allow_live": True, "allow_prematch": False, "bettype_by_sport": {}},
     },
+    {
+        "id": "E09",
+        "note": "unit filter drops a rival (Games) fixture when a (Sets) row exists",
+        "bet": {"home": "Inter", "away": "Juventus", "sportId": 3,
+                "market_type": "ML Match", "preferred_resulting_unit": "sets"},
+        "games": [_match_game("Inter Milan (Sets)", "Juventus (Sets)", 1, 101, "ATP"),
+                  _match_game("Inter Miami (Games)", "Juventus (Games)", 2, 102, "ATP")],
+    },
+    {
+        "id": "E10",
+        "note": "league filter drops the wrong-league row, selects the right-league one",
+        "bet": {"home": "Inter", "away": "Juventus", "sportId": 1,
+                "market_type": "ML Match", "title": "Serie A"},
+        "games": [_match_game("Inter", "Juventus", 1, 101, "La Liga"),
+                  _match_game("Inter Milan", "Juventus", 2, 102, "Serie A")],
+    },
 ]
 
 
