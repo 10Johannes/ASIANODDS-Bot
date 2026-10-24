@@ -2,7 +2,7 @@ import copy
 import json
 import os
 import threading
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Optional, Tuple
 
 from .atomic_io import atomic_write_json, backup_path_for, read_json_or
 from .metrics import record_config_load_failure
@@ -214,6 +214,42 @@ def _alert_config(message: str) -> None:
     print(f"[config] ALERT: {message}", flush=True)
 
 
+# --- F7: the normalized-config cache -----------------------------------------
+#
+# `load_config()` used to re-read config.json and re-run ~150 lines of
+# normalization on every call -- once per inbound message, plus every command
+# handler. The result is now cached against the file's identity. Anything that
+# changes the file (an in-place edit, or the atomic replace `save_config` uses)
+# changes the signature, so an operator edit is still picked up without a
+# restart; only an unchanged file is served from cache.
+#
+# The signature is taken *before* the read. If the file changes mid-read the
+# content may be newer than the signature, which can only cost one redundant
+# reload on the next call -- never a stale hit. Taking it after the read would
+# let old content be filed under a new signature, which would be permanently
+# stale.
+_CONFIG_CACHE: Optional[Tuple[tuple, Dict[str, Any]]] = None
+
+
+def _config_signature() -> tuple:
+    try:
+        st = os.stat(CONFIG_FILE)
+    except OSError:
+        return (CONFIG_FILE, None)
+    return (CONFIG_FILE, st.st_mtime_ns, st.st_size, getattr(st, "st_ino", None))
+
+
+def clear_config_cache() -> None:
+    """Drop the cached normalized config (F7).
+
+    ``save_config`` calls this after writing so the next ``load_config`` sees the
+    new file. Tests that rewrite ``CONFIG_FILE`` directly can call it to force a
+    fresh read too.
+    """
+    global _CONFIG_CACHE
+    _CONFIG_CACHE = None
+
+
 def _load_config_payload() -> Tuple[Dict[str, Any], bool]:
     """Return ``(payload, trusted)``.
 
@@ -253,12 +289,12 @@ def _load_config_payload() -> Tuple[Dict[str, Any], bool]:
     return {}, False
 
 
-def load_config() -> Dict[str, Any]:
-    # Load existing config if present. Never raises into the caller: this runs as
-    # the first statement of the Telegram message handler, so an exception here
-    # would kill every inbound message with no usable error.
-    data, trusted = _load_config_payload()
+def _normalize_config(data: Dict[str, Any], trusted: bool) -> Dict[str, Any]:
+    """Merge ``data`` over ``DEFAULT_CONFIG`` and normalize every runtime knob.
 
+    Split out of ``load_config`` so the F7 cache can reuse a normalized result
+    instead of re-running this on every message.
+    """
     # Merge defaults without overwriting user-specified values. deepcopy, not
     # copy: the shallow version leaves every mutable default (channel_settings,
     # feed_mirror_sports, tipster_settings) aliased to the module-level object, so
@@ -406,6 +442,27 @@ def load_config() -> Dict[str, Any]:
     return merged
 
 
+def load_config() -> Dict[str, Any]:
+    # Load existing config if present. Never raises into the caller: this runs as
+    # the first statement of the Telegram message handler, so an exception here
+    # would kill every inbound message with no usable error.
+    #
+    # F7: an unchanged file is served from the cache (one read + one
+    # normalization for N operations). The cached dict is deep-copied on the way
+    # out because handlers do load -> mutate -> save; handing back the shared
+    # object would leak an unsaved mutation into the next caller.
+    global _CONFIG_CACHE
+    signature = _config_signature()
+    cached = _CONFIG_CACHE
+    if cached is not None and cached[0] == signature:
+        return copy.deepcopy(cached[1])
+
+    data, trusted = _load_config_payload()
+    merged = _normalize_config(data, trusted)
+    _CONFIG_CACHE = (signature, copy.deepcopy(merged))
+    return merged
+
+
 def save_config(cfg: Dict[str, Any]) -> None:
     # Normalize sport toggles and keep soccer/football aliases in sync.
     cfg["allow_tennis"] = _coerce_bool(cfg.get("allow_tennis", DEFAULT_CONFIG["allow_tennis"]), DEFAULT_CONFIG["allow_tennis"])
@@ -460,3 +517,7 @@ def save_config(cfg: Dict[str, Any]) -> None:
         # backup=True refreshes config.json.bak so the previous known-good config
         # is always one rename away.
         atomic_write_json(CONFIG_FILE, cfg, backup=True)
+        # F7: the file just changed; drop the normalized cache so the next
+        # load_config() re-reads. (Filling the cache from `cfg` would be wrong:
+        # save_config normalizes only a subset of the knobs load_config does.)
+        clear_config_cache()
