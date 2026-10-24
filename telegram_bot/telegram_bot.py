@@ -18,6 +18,7 @@ from telethon import TelegramClient, events
 from . import pending_store
 from .commands.stakes import STAKE_COMMANDS, handle_stake_commands
 from .commands.sports import handle_sports_command
+from .commands.diagnostics import DIAGNOSTICS_COMMANDS, handle_diagnostics_command
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier, env_file_path
 
@@ -3352,19 +3353,8 @@ def run() -> None:
                     await event.reply("âš ï¸ Usage: /catchuplimit <number>")
                 return
 
-            elif cmd == "/showconfig":
-                cfg_text = json.dumps(cfg, indent=2)
-                await event.reply(f"ðŸ“Œ Current Config:\n<pre>{cfg_text}</pre>", parse_mode="html")
-                return
-
-            elif cmd == "/metrics":
-                # Plan Â§1.3. Read-only: reports M1/M2/M3/M9/M10 from the
-                # in-process registry. No network call, so it stays usable when
-                # the API is the thing that is broken.
-                try:
-                    await event.reply(format_metrics_report())
-                except Exception as exc:
-                    await event.reply(f"âš ï¸ Metrics unavailable: {exc}")
+            elif cmd in DIAGNOSTICS_COMMANDS:
+                await handle_diagnostics_command(event, cfg, cmd)
                 return
 
             elif cmd == "/balance":
