@@ -1468,7 +1468,6 @@ async def resolve_event_and_line(
         
         # Store odds info
         bet_info["api_odds"] = api_odds
-        bet_info["feed_odds"] = api_odds  # Preserve feed BEST odds for tolerance check
         bet_info["bookie_odds"] = bookie_odds_str
         bet_info["preferred_bookie"] = preferred_bookie
         

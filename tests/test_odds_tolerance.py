@@ -302,6 +302,19 @@ class TestRetryLadderTolerance:
         assert returned is False  # 1.80 < 1.91 - 0.05 == 1.86
         assert run.place_calls == []
 
+    def test_stale_feed_odds_cannot_move_the_tolerance_decision(self, monkeypatch):
+        """F22: ``feed_odds`` was dead -- written by the resolver, never read.
+
+        The tolerance gate is driven by ``api_odds`` alone. Even if a stale
+        ``feed_odds`` survives on a resolved record (an old resolver version or a
+        persisted dict), it must not change the decision, so deleting the field
+        cannot alter behaviour.
+        """
+        run = LadderRun(monkeypatch, payload_factory=_payload_factory("PIN:1.80"))
+        returned = run.run(_resolved(feed_odds=9.99), _cfg(odds_tolerance=0.05))
+        assert returned is False  # still gated on api_odds 1.91, not feed_odds 9.99
+        assert run.place_calls == []
+
     def test_boundary_is_inclusive(self, monkeypatch):
         run = LadderRun(monkeypatch, payload_factory=_payload_factory("PIN:1.86"))
         returned = run.run(_resolved(), _cfg(odds_tolerance=0.05))
