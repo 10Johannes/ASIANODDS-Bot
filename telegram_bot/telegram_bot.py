@@ -24,6 +24,7 @@ from .commands.channelinfo import handle_showchannels_command
 from .commands.restart import handle_restart_command
 from .commands.leagues import LEAGUES_COMMANDS, handle_leagues_command
 from .commands.oddsinfo import ODDS_INFO_COMMANDS, handle_odds_info_command
+from .commands.balance import handle_balance_command
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier, env_file_path
 
@@ -3341,25 +3342,7 @@ def run() -> None:
                 return
 
             elif cmd == "/balance":
-                try:
-                    data = await asyncio.to_thread(client_api.get_account_summary)
-                    summary = parse_account_summary_fields(data.get("Result", {}))
-                    currency = summary["currency"]
-                    credit_line = (
-                        f"{summary['credit']} {currency}".strip()
-                        if currency
-                        else str(summary["credit"])
-                    )
-                    await event.reply(
-                        f"ðŸ’° *Account Summary:*\n"
-                        f"Credit: {credit_line}\n"
-                        f"Outstanding: {summary['outstanding']}\n"
-                        f"Today P&L: {summary['today_pnl']}\n"
-                        f"Yesterday P&L: {summary['yesterday_pnl']}",
-                        parse_mode="markdown",
-                    )
-                except Exception as exc:
-                    await event.reply(f"âš ï¸ Balance check failed: {exc}")
+                await handle_balance_command(event, cfg)
                 return
 
             elif cmd == "/bets":
