@@ -20,6 +20,7 @@ from .commands.stakes import STAKE_COMMANDS, handle_stake_commands
 from .commands.sports import handle_sports_command
 from .commands.diagnostics import DIAGNOSTICS_COMMANDS, handle_diagnostics_command
 from .commands.configlists import CONFIG_LIST_COMMANDS, handle_config_list_command
+from .commands.channelinfo import handle_showchannels_command
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier, env_file_path
 
@@ -4063,15 +4064,7 @@ def run() -> None:
                 return
 
             elif cmd == "/showchannels":
-                env_current = load_env()
-                response = "ðŸ“¡ *Channel Configuration:*\n\n"
-                response += f"ðŸ‘‚ *Listener Channel (TELEGRAM_CHANNEL):* {env_current.telegram.channel or '(not set)'}\n"
-                forwarders_display = ", ".join(env_current.telegram.forwarder_channels) if env_current.telegram.forwarder_channels else "(not set)"
-                response += f"ðŸ“¤ *Forwarder Channels:* {forwarders_display}\n"
-                listeners_display = ", ".join(env_current.telegram.listener_channels) if env_current.telegram.listener_channels else "(not set)"
-                response += f"ðŸ‘‚ *Additional Listener Channels:* {listeners_display}\n"
-                response += f"ðŸ“ *Note:* TELEGRAM_CHANNEL is used for both listening to bets and sending log messages.\n"
-                await event.reply(response, parse_mode="markdown")
+                await handle_showchannels_command(event)
                 return
 
             elif cmd == "/restart":
