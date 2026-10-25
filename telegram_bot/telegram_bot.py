@@ -22,6 +22,7 @@ from .commands.diagnostics import DIAGNOSTICS_COMMANDS, handle_diagnostics_comma
 from .commands.configlists import CONFIG_LIST_COMMANDS, handle_config_list_command
 from .commands.channelinfo import handle_showchannels_command
 from .commands.restart import handle_restart_command
+from .commands.leagues import LEAGUES_COMMANDS, handle_leagues_command
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier, env_file_path
 
@@ -2976,11 +2977,9 @@ def run() -> None:
                 await handle_sports_command(event, cfg, parts)
                 return
 
-            elif cmd in ("/leagues", "/league"):
-                usage = "âš ï¸ Use: /leagues <tennis|soccer|football|basketball|rugby|rugbyunion> [filter]"
-                if len(parts) < 2:
-                    await event.reply(usage)
-                    return
+            elif cmd in LEAGUES_COMMANDS:
+                await handle_leagues_command(event, cfg, parts)
+                return
 
                 sport_key = parts[1].lower()
                 sport_map = {
