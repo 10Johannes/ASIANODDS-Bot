@@ -21,6 +21,7 @@ from .commands.sports import handle_sports_command
 from .commands.diagnostics import DIAGNOSTICS_COMMANDS, handle_diagnostics_command
 from .commands.configlists import CONFIG_LIST_COMMANDS, handle_config_list_command
 from .commands.channelinfo import handle_showchannels_command
+from .commands.restart import handle_restart_command
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier, env_file_path
 
@@ -4068,31 +4069,7 @@ def run() -> None:
                 return
 
             elif cmd == "/restart":
-                await event.reply("ðŸ”„ Restarting bot in 2 seconds...")
-                
-                async def restart_bot():
-                    """Gracefully disconnect and restart the bot"""
-                    await asyncio.sleep(2)
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
-                    
-                    # Try to restart automatically
-                    try:
-                        # Get the Python executable and script path
-                        python = sys.executable
-                        script = sys.argv[0]
-                        
-                        # Restart the process
-                        os.execv(python, [python] + sys.argv)
-                    except Exception:
-                        # If automatic restart fails, exit with code 2
-                        # (wrapper scripts can catch this and restart)
-                        os._exit(2)
-                
-                # Schedule restart task
-                spawn_background(restart_bot())
+                await handle_restart_command(event, client)
                 return
 
         # Determine which channel this message came from.
