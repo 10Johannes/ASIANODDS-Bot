@@ -27,6 +27,7 @@ from .commands.oddsinfo import ODDS_INFO_COMMANDS, handle_odds_info_command
 from .commands.balance import handle_balance_command
 from .commands.bets import handle_bets_command
 from .commands.nonrunningbets import handle_nonrunningbets_command
+from .commands.settledbets import handle_settledbets_command
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier, env_file_path
 
@@ -3397,19 +3398,7 @@ def run() -> None:
                 return
 
             elif cmd == "/settledbets":
-                try:
-                    bets = await asyncio.to_thread(client_api.get_settled_bet_list)
-                    text = _format_bet_list_message(
-                        bets,
-                        title="ðŸ“‹ *Settled Bets*",
-                        empty_text=(
-                            "ðŸ“‹ No settled bets found in the last non-running batch "
-                            "(Won/Lost/Void). Try `/nonrunningbets` for rejected/pending."
-                        ),
-                    )
-                    await event.reply(text, parse_mode="markdown")
-                except Exception as exc:
-                    await event.reply(f"âš ï¸ Failed to get settled bets: {exc}")
+                await handle_settledbets_command(event, cfg)
                 return
 
             elif cmd in ("/historystatement", "/statement"):
