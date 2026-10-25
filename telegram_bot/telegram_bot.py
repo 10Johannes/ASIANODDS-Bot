@@ -19,6 +19,7 @@ from . import pending_store
 from .commands.stakes import STAKE_COMMANDS, handle_stake_commands
 from .commands.sports import handle_sports_command
 from .commands.diagnostics import DIAGNOSTICS_COMMANDS, handle_diagnostics_command
+from .commands.configlists import CONFIG_LIST_COMMANDS, handle_config_list_command
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier, env_file_path
 
@@ -3852,11 +3853,9 @@ def run() -> None:
                     await event.reply("âš ï¸ Invalid number.")
                 return
 
-            elif cmd == "/channelstakelist":
-                channel_settings = cfg.get("channel_settings") or {}
-                if not isinstance(channel_settings, dict) or not channel_settings:
-                    await event.reply("â„¹ï¸ No channel stake overrides configured.")
-                    return
+            elif cmd in CONFIG_LIST_COMMANDS:
+                await handle_config_list_command(event, cfg, cmd)
+                return
 
                 response = "ðŸ·ï¸ *Channel Stake Overrides:*\n\n"
                 for ch_key, settings in channel_settings.items():
@@ -3935,11 +3934,9 @@ def run() -> None:
                 await event.reply(f"âœ… {channel_key} forwarding mode set to: {mode}")
                 return
 
-            elif cmd == "/channelforwardlist":
-                channel_forwarding = cfg.get("channel_forwarding") or {}
-                if not isinstance(channel_forwarding, dict) or not channel_forwarding:
-                    await event.reply("â„¹ï¸ No per-channel forwarding modes configured (default is bet-only).")
-                    return
+            elif cmd in CONFIG_LIST_COMMANDS:
+                await handle_config_list_command(event, cfg, cmd)
+                return
 
                 response = "ðŸ“¤ *Per-Channel Forwarding Modes:*\n\n"
                 for ch_key, mode_val in channel_forwarding.items():
@@ -3964,11 +3961,9 @@ def run() -> None:
                     await event.reply("âš ï¸ Channel key not found in channel_forwarding. Use /channelforwardlist to see keys.")
                 return
 
-            elif cmd == "/tipsterlist":
-                tipster_settings = cfg.get("tipster_settings", {})
-                if not tipster_settings:
-                    await event.reply("ðŸ“‹ No tipster-specific settings configured.")
-                    return
+            elif cmd in CONFIG_LIST_COMMANDS:
+                await handle_config_list_command(event, cfg, cmd)
+                return
                 
                 response = "ðŸ“‹ *Configured Tipsters:*\n\n"
                 for tipster, settings in tipster_settings.items():
