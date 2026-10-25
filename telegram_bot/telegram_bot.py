@@ -23,6 +23,7 @@ from .commands.configlists import CONFIG_LIST_COMMANDS, handle_config_list_comma
 from .commands.channelinfo import handle_showchannels_command
 from .commands.restart import handle_restart_command
 from .commands.leagues import LEAGUES_COMMANDS, handle_leagues_command
+from .commands.oddsinfo import ODDS_INFO_COMMANDS, handle_odds_info_command
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier, env_file_path
 
@@ -3058,19 +3059,9 @@ def run() -> None:
                             pass
                 return
 
-            elif cmd == "/bettype":
-                # Usage:
-                #   /bettype prematch|live|both
-                #   /bettype <tennis|soccer|football|basketball|rugby|rugbyunion> prematch|live|both|clear
-                #   /bettype list
-                if len(parts) <= 1:
-                    await event.reply(
-                        "âš ï¸ Use:\n"
-                        "- /bettype prematch | live | both\n"
-                        "- /bettype <tennis|soccer|football|basketball|rugby|rugbyunion> prematch | live | both | clear\n"
-                        "- /bettype list"
-                    )
-                    return
+            elif cmd in ODDS_INFO_COMMANDS:
+                await handle_odds_info_command(event, cfg, parts, cmd)
+                return
 
                 sub = parts[1].lower().strip()
 
@@ -3154,15 +3145,9 @@ def run() -> None:
                     await event.reply("âš ï¸ Invalid number.")
                 return
 
-            elif cmd == "/minglobalodds":
-                if len(parts) == 1:
-                    cur = float(cfg.get("global_min_odds", 1.15))
-                    await event.reply(
-                        f"ðŸ“Š Global minimum odds: {cur}\n"
-                        f"(Tips below this are ignored; API price must be â‰¥ max(this, tipster text min). "
-                        f"Send `/minglobalodds 1.20` to change, or `/minglobalodds 0` to disable.)"
-                    )
-                    return
+            elif cmd in ODDS_INFO_COMMANDS:
+                await handle_odds_info_command(event, cfg, parts, cmd)
+                return
                 try:
                     v = float(parts[1])
                 except ValueError:
@@ -3212,11 +3197,9 @@ def run() -> None:
                     await event.reply("âš ï¸ Invalid number.")
                 return
 
-            elif cmd == "/channeloddslist":
-                channel_settings = cfg.get("channel_settings") or {}
-                if not isinstance(channel_settings, dict) or not channel_settings:
-                    await event.reply("â„¹ï¸ No channel settings configured.")
-                    return
+            elif cmd in ODDS_INFO_COMMANDS:
+                await handle_odds_info_command(event, cfg, parts, cmd)
+                return
 
                 rows: list[str] = []
                 for ch_key, settings in channel_settings.items():
@@ -3289,11 +3272,9 @@ def run() -> None:
                     await event.reply("âš ï¸ Invalid number.")
                 return
 
-            elif cmd == "/tipsteroddslist":
-                tipster_settings = cfg.get("tipster_settings", {})
-                if not isinstance(tipster_settings, dict) or not tipster_settings:
-                    await event.reply("â„¹ï¸ No tipster settings configured.")
-                    return
+            elif cmd in ODDS_INFO_COMMANDS:
+                await handle_odds_info_command(event, cfg, parts, cmd)
+                return
 
                 rows: list[str] = []
                 for tipster, settings in tipster_settings.items():
