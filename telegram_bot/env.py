@@ -1,9 +1,32 @@
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import List, Optional
 from dotenv import dotenv_values
 from pathlib import Path
+
+
+def configure_utf8_stdio() -> None:
+    """Make emoji-safe console output on Windows/cp1252 terminals.
+
+    ``load_env`` prints a startup banner with emoji. A cp1252 stdout raises
+    ``UnicodeEncodeError`` before the bot can connect, so configure both
+    streams once, before any banner is emitted.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _safe_print(message: str) -> None:
+    """Print *message*, degrading non-ASCII gracefully if reconfigure failed."""
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        print(str(message).encode("ascii", "replace").decode("ascii"))
 
 
 @dataclass
@@ -223,6 +246,7 @@ def _split_channel_entries(raw: str) -> List[str]:
 
 
 def load_env() -> AppEnv:
+    configure_utf8_stdio()
     env_path = env_file_path()
     if not os.path.exists(env_path):
         raise FileNotFoundError(f"❌ .env file not found at: {env_path}")
@@ -267,7 +291,7 @@ def load_env() -> AppEnv:
         )
 
     # --- Print debug info (mask sensitive data) ---
-    print("✅ Environment variables loaded successfully!")
+    _safe_print("✅ Environment variables loaded successfully!")
     print(f"  API_ID: {api_id}")
     print(f"  API_HASH: {_SECRET_MASK}")
     print(f"  TELEGRAM_CHANNEL (Listener): {channel or '(not set)'}")
@@ -295,7 +319,7 @@ def load_env() -> AppEnv:
     print(f"  ASIANODDS_USERNAME: {ao_user}")
     print(f"  ASIANODDS_PASSWORD: {_SECRET_MASK}")
     if len(ao_pass) == 32 and re.fullmatch(r"[0-9a-fA-F]{32}", ao_pass):
-        print(
+        _safe_print(
             "  ⚠️ ASIANODDS_PASSWORD looks like an MD5 hash. "
             "Set your plain API password instead; the bot hashes it for login."
         )
@@ -324,4 +348,4 @@ def load_env() -> AppEnv:
 # Example usage
 if __name__ == "__main__":
     env = load_env()
-    print("\n🎯 Environment loaded and ready to use!")
+    _safe_print("\n🎯 Environment loaded and ready to use!")

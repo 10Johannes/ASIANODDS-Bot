@@ -18,9 +18,9 @@ async def handle_bets_command(event: Any, cfg: Dict[str, Any]) -> None:
             all_data = await asyncio.to_thread(client_api.get_bets)
             all_bets = client_api.parse_running_bets(all_data)
             if not all_bets:
-                await event.reply("ðŸ“‹ No bets found.")
+                await event.reply("📋 No bets found.")
             else:
-                lines = [f"ðŸ“‹ *Recent Bets ({len(all_bets)}):*\n"]
+                lines = [f"📋 *Recent Bets ({len(all_bets)}):*\n"]
                 for i, b in enumerate(all_bets[:20], 1):
                     home = b.get("HomeName", "?")
                     away = b.get("AwayName", "?")
@@ -33,20 +33,20 @@ async def handle_bets_command(event: Any, cfg: Dict[str, Any]) -> None:
                     hdp = b.get("HdpOrGoal", "")
                     ref = b.get("ReferenceNumber", "")
 
-                    status_icon = "âœ…" if status == "Won" else "âŒ" if status in ("Lost", "Rejected") else "â³"
+                    status_icon = "✅" if status == "Won" else "❌" if status in ("Lost", "Rejected") else "⏳"
                     hdp_str = f" ({hdp})" if hdp else ""
-                    ref_str = f"\n   ðŸ·ï¸ Ref: {ref}" if ref else ""
+                    ref_str = f"\n   🏷️ Ref: {ref}" if ref else ""
 
                     lines.append(
                         f"{i}. {home} vs {away}\n"
-                        f"   ðŸ“Œ {bet_type}{hdp_str} | ðŸ“ˆ {odds} | ðŸ’° {stake}\n"
-                        f"   ðŸ¦ {bookie} | {status_icon} {status} | {league}{ref_str}"
+                        f"   📌 {bet_type}{hdp_str} | 📈 {odds} | 💰 {stake}\n"
+                        f"   🏦 {bookie} | {status_icon} {status} | {league}{ref_str}"
                     )
                 if len(all_bets) > 20:
                     lines.append(f"\n... and {len(all_bets) - 20} more")
                 await event.reply("\n".join(lines), parse_mode="markdown")
         else:
-            lines = [f"ðŸ“‹ *Running Bets ({len(running_bets)}):*\n"]
+            lines = [f"📋 *Running Bets ({len(running_bets)}):*\n"]
             for i, b in enumerate(running_bets[:20], 1):
                 home = b.get("HomeName", "?")
                 away = b.get("AwayName", "?")
@@ -59,18 +59,18 @@ async def handle_bets_command(event: Any, cfg: Dict[str, Any]) -> None:
                 ref = b.get("ReferenceNumber", "")
 
                 hdp_str = f" ({hdp})" if hdp else ""
-                ref_str = f"\n   ðŸ·ï¸ Ref: {ref}" if ref else ""
+                ref_str = f"\n   🏷️ Ref: {ref}" if ref else ""
 
                 lines.append(
                     f"{i}. {home} vs {away}\n"
-                    f"   ðŸ“Œ {bet_type}{hdp_str} | ðŸ“ˆ {odds} | ðŸ’° {stake}\n"
-                    f"   ðŸ¦ {bookie} | {league}{ref_str}"
+                    f"   📌 {bet_type}{hdp_str} | 📈 {odds} | 💰 {stake}\n"
+                    f"   🏦 {bookie} | {league}{ref_str}"
                 )
             if len(running_bets) > 20:
                 lines.append(f"\n... and {len(running_bets) - 20} more")
             await event.reply("\n".join(lines), parse_mode="markdown")
     except Exception as exc:
-        await event.reply(f"âš ï¸ Failed to get bets: {exc}")
+        await event.reply(f"⚠️ Failed to get bets: {exc}")
 
 
 BETS_COMMANDS = ("/bets",)

@@ -19,7 +19,7 @@ async def handle_balance_command(event: Any, cfg: Dict[str, Any]) -> None:
             else str(summary["credit"])
         )
         await event.reply(
-            f"ðŸ’° *Account Summary:*\n"
+            f"💰 *Account Summary:*\n"
             f"Credit: {credit_line}\n"
             f"Outstanding: {summary['outstanding']}\n"
             f"Today P&L: {summary['today_pnl']}\n"
@@ -27,7 +27,7 @@ async def handle_balance_command(event: Any, cfg: Dict[str, Any]) -> None:
             parse_mode="markdown",
         )
     except Exception as exc:
-        await event.reply(f"âš ï¸ Balance check failed: {exc}")
+        await event.reply(f"⚠️ Balance check failed: {exc}")
 
 
 BALANCE_COMMANDS = ("/balance",)

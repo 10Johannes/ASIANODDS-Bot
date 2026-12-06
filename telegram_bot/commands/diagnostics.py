@@ -19,15 +19,15 @@ async def handle_diagnostics_command(event: Any, cfg: Dict[str, Any], cmd: str) 
     """Apply ``/showconfig`` or ``/metrics``."""
     if cmd == "/showconfig":
         cfg_text = json.dumps(cfg, indent=2)
-        await event.reply(f"ðŸ“Œ Current Config:\n<pre>{cfg_text}</pre>", parse_mode="html")
+        await event.reply(f"📌 Current Config:\n<pre>{cfg_text}</pre>", parse_mode="html")
         return
 
     elif cmd == "/metrics":
-        # Plan Â§1.3. Read-only: reports M1/M2/M3/M9/M10 from the
+        # Plan §1.3. Read-only: reports M1/M2/M3/M9/M10 from the
         # in-process registry. No network call, so it stays usable when
         # the API is the thing that is broken.
         try:
             await event.reply(format_metrics_report())
         except Exception as exc:
-            await event.reply(f"âš ï¸ Metrics unavailable: {exc}")
+            await event.reply(f"⚠️ Metrics unavailable: {exc}")
         return

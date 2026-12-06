@@ -11,15 +11,15 @@ async def handle_settledbets_command(event: Any, cfg: Dict[str, Any]) -> None:
         bets = await asyncio.to_thread(client_api.get_settled_bet_list)
         text = _format_bet_list_message(
             bets,
-            title="ðŸ“‹ *Settled Bets*",
+            title="📋 *Settled Bets*",
             empty_text=(
-                "ðŸ“‹ No settled bets found in the last non-running batch "
+                "📋 No settled bets found in the last non-running batch "
                 "(Won/Lost/Void). Try `/nonrunningbets` for rejected/pending."
             ),
         )
         await event.reply(text, parse_mode="markdown")
     except Exception as exc:
-        await event.reply(f"âš ï¸ Failed to get settled bets: {exc}")
+        await event.reply(f"⚠️ Failed to get settled bets: {exc}")
 
 
 SETTLEDBETS_COMMANDS = ("/settledbets",)

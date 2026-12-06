@@ -62,6 +62,7 @@ Move placement logic to `telegram_bot/placement/` with tests. Extend `tests/deci
 - Catch-up and live handlers share the same chat state key (with legacy cursor migration).
 - Accepted-price check alerts when the accepted price is below tolerance.
 - `/tipsterraise` toggles the per-tipster raise policy; `/tipsterlist` shows it.
+- Emoji-safe startup: UTF-8 stdout/stderr reconfiguration plus safe fallback prints; all cp1252-mojibake source strings repaired; regression test added.
 - Config docs, example config, and tests updated; schema is 63 top-level keys.
 
 ### Open / pending decisions

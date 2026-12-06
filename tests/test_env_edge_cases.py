@@ -179,3 +179,38 @@ def test_secrets_are_masked_with_a_fixed_length(dotenv_path, capsys) -> None:
     assert "Sup3rS3cretPassword" not in printed
     for secret in ("Sup3rS3cretHashValue", "Sup3rS3cretPassword"):
         assert "*" * len(secret) not in printed
+
+
+class _FakeStream:
+    encoding = "cp1252"
+
+    def __init__(self) -> None:
+        self.kwargs = None
+
+    def reconfigure(self, **kwargs) -> None:
+        self.kwargs = kwargs
+
+
+def test_configure_utf8_stdio_reconfigures_both_streams(monkeypatch) -> None:
+    out = _FakeStream()
+    err = _FakeStream()
+    monkeypatch.setattr(env_mod.sys, "stdout", out)
+    monkeypatch.setattr(env_mod.sys, "stderr", err)
+    env_mod.configure_utf8_stdio()
+    assert out.kwargs == {"encoding": "utf-8", "errors": "replace"}
+    assert err.kwargs == {"encoding": "utf-8", "errors": "replace"}
+
+
+def test_safe_print_falls_back_to_ascii(monkeypatch) -> None:
+    calls = []
+
+    def fake_print(message):
+        calls.append(str(message))
+        if len(calls) == 1:
+            raise UnicodeEncodeError("charmap", str(message), 0, 1, "bad")
+
+    monkeypatch.setattr("builtins.print", fake_print)
+    env_mod._safe_print("✅ ok")
+    assert calls[0] == "✅ ok"
+    assert "?" in calls[1]
+    assert "ok" in calls[1]

@@ -66,10 +66,10 @@ async def handle_sports_command(event: Any, cfg: Dict[str, Any], parts: List[str
         cfg["allow_basketball"] = True
         cfg["allow_rugby_union"] = True
     else:
-        await event.reply("âš ï¸ Use: /sports tennis | soccer | football | basketball | rugby | rugbyunion | both | all")
+        await event.reply("⚠️ Use: /sports tennis | soccer | football | basketball | rugby | rugbyunion | both | all")
         return
     save_config(cfg)
     await event.reply(
-        f"âœ… Sports updated: Tennis={cfg['allow_tennis']} Soccer={cfg['allow_soccer']} Football={cfg['allow_football']} Basketball={cfg['allow_basketball']} RugbyUnion={cfg.get('allow_rugby_union', True)}"
+        f"✅ Sports updated: Tennis={cfg['allow_tennis']} Soccer={cfg['allow_soccer']} Football={cfg['allow_football']} Basketball={cfg['allow_basketball']} RugbyUnion={cfg.get('allow_rugby_union', True)}"
     )
     return
