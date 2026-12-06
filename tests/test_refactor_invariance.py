@@ -27,6 +27,7 @@ structural change (F11, F21) is gated on. The baseline is written only by
 Run: python -m pytest tests/test_refactor_invariance.py -q
 """
 from __future__ import annotations
+import copy
 
 import ast
 import os
@@ -115,7 +116,7 @@ def test_corpus_decisions_identical():
     ``tests/corpus_spec.py``. Any parser change that flips a row — intended or
     not — fails here.
     """
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["tipster_settings"] = {}
     cfg["api_sport_ids"] = {}
 

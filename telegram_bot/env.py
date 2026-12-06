@@ -2,7 +2,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from typing import List, Optional
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 from pathlib import Path
 
 
@@ -104,6 +104,50 @@ def _resolve_env_path(env_value: Optional[str] = None) -> str:
 
 ENV_FILE = _resolve_env_path(os.getenv("ENV_FILE"))
 
+# .env is authoritative for the variables the project owns. ``load_dotenv``'s
+# default (override=False) let a stale process environment win, so a restart
+# after editing .env could keep using old credentials or channels. Apply the
+# file's values with override=True semantics, but only for these keys: an
+# unrelated variable that happens to appear in .env (PATH, proxies, ...) must
+# never be overwritten.
+_OWNED_ENV_KEYS = (
+    "API_ID",
+    "API_HASH",
+    "TELEGRAM_CHANNEL",
+    "FORWARDER_CHANNELS",
+    "FORWARDER_CHANNEL",
+    "LISTENER_CHANNELS",
+    "LISTENER_CHANNEL",
+    "ASIANODDS_USERNAME",
+    "ASIANODDS_PASSWORD",
+    "ASIANODDS_ODDS_FORMAT",
+    "ASIANODDS_BOOKIES",
+    "ASIANODDS_API_LOGIN_URL",
+    "ASIANODDS_API_BASE_URL",
+    "PS3838_USERNAME",
+    "PS3838_PASSWORD",
+    # Startup catch-up is controlled from .env by /catchup and /catchuplimit,
+    # but the reader only applies owned keys. Without these the commands wrote a
+    # value nothing ever loaded, so catch-up silently stayed at its default.
+    "CATCH_UP",
+    "CATCH_UP_LIMIT",
+)
+
+# New/legacy pairs must be considered together: a stale process value on the
+# other side of a fallback would otherwise shadow the file's choice (or be
+# merged into the channel list as an unwanted extra entry).
+_LEGACY_ENV_GROUPS = (
+    ("FORWARDER_CHANNELS", "FORWARDER_CHANNEL"),
+    ("LISTENER_CHANNELS", "LISTENER_CHANNEL"),
+    ("ASIANODDS_USERNAME", "PS3838_USERNAME"),
+    ("ASIANODDS_PASSWORD", "PS3838_PASSWORD"),
+    ("ASIANODDS_API_LOGIN_URL", "ASIANODDS_API_BASE_URL"),
+)
+
+# Fixed-length mask: '*' * len(secret) leaks the secret's length (and prints a
+# different number of stars for short vs long values).
+_SECRET_MASK = "***"
+
 
 def env_file_path() -> str:
     """Return the resolved .env path.
@@ -115,16 +159,80 @@ def env_file_path() -> str:
     return ENV_FILE
 
 
+def _apply_env_file_values(env_path: str) -> None:
+    """Load .env with override semantics limited to project-owned keys.
+
+    Precedence, documented here for operators: a key defined in .env beats the
+    process environment; a key absent from .env keeps its process value. The
+    exception is a legacy sibling defined in .env -- its stale process value is
+    dropped so it cannot win a fallback or be merged into a channel list.
+    """
+    file_values = dotenv_values(env_path)
+    for key in _OWNED_ENV_KEYS:
+        if key in file_values:
+            value = file_values[key]
+            if value is None:  # bare key with no '=': treat as unset
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    for group in _LEGACY_ENV_GROUPS:
+        if any(key in file_values for key in group):
+            for key in group:
+                if key not in file_values:
+                    os.environ.pop(key, None)
+
+
+def _first_env_value(*keys: str) -> str:
+    """First non-empty *cleaned* value from *keys* (new name before legacy).
+
+    Cleaning each candidate before choosing matters: a comment-only new-style
+    value must not shadow a valid legacy value.
+    """
+    for key in keys:
+        value = _clean_env_value(os.getenv(key))
+        if value:
+            return value
+    return ""
+
+
+def _split_channel_entries(raw: str) -> List[str]:
+    """Split a channel list on commas with optional surrounding whitespace.
+
+    Quotes group an entry containing a comma or spaces. Whitespace inside one
+    entry is significant: channel titles may contain spaces, and splitting on
+    arbitrary whitespace used to turn a single channel into several.
+    """
+    entries: List[str] = []
+    current: List[str] = []
+    quote: Optional[str] = None
+    for char in raw:
+        if quote:
+            if char == quote:
+                quote = None
+            else:
+                current.append(char)
+        elif char in ("'", '"'):
+            quote = char
+        elif char == ",":
+            entries.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    entries.append("".join(current).strip())
+    return [entry for entry in entries if entry]
+
+
 def load_env() -> AppEnv:
-    env_path = ENV_FILE
+    env_path = env_file_path()
     if not os.path.exists(env_path):
         raise FileNotFoundError(f"❌ .env file not found at: {env_path}")
 
-    load_dotenv(env_path)
+    _apply_env_file_values(env_path)
 
-    # Read environment variables
-    api_id_str = os.getenv("API_ID", "")
-    api_hash = os.getenv("API_HASH", "")
+    # Read environment variables (all cleaned before use, including inline
+    # comments and stray whitespace from hand-edited .env files).
+    api_id_str = _clean_env_value(os.getenv("API_ID"))
+    api_hash = _clean_env_value(os.getenv("API_HASH"))
     channel = _normalize_channel_identifier(_clean_env_value(os.getenv("TELEGRAM_CHANNEL", "")))
     # Allow both new multi-value vars and legacy single-value vars.
     # Merge both sources to avoid ambiguity when users have both set.
@@ -134,15 +242,11 @@ def load_env() -> AppEnv:
     listener_channels_raw_single = _clean_env_value(os.getenv("LISTENER_CHANNEL", ""))
 
     # AsianOdds credentials (with backwards compatibility for PS3838 env vars)
-    ao_user = (os.getenv("ASIANODDS_USERNAME") or os.getenv("PS3838_USERNAME", "")).strip()
-    ao_pass = (os.getenv("ASIANODDS_PASSWORD") or os.getenv("PS3838_PASSWORD", "")).strip()
-    ao_odds_format = os.getenv("ASIANODDS_ODDS_FORMAT", "00")  # 00=Decimal, MY=Malaysian, HK=Hong Kong
-    ao_bookies = (os.getenv("ASIANODDS_BOOKIES", "ALL") or "ALL").strip()
-    if not ao_bookies:
-        ao_bookies = "ALL"
-    ao_api_login_url = _clean_env_value(
-        os.getenv("ASIANODDS_API_LOGIN_URL") or os.getenv("ASIANODDS_API_BASE_URL", "")
-    )
+    ao_user = _first_env_value("ASIANODDS_USERNAME", "PS3838_USERNAME")
+    ao_pass = _first_env_value("ASIANODDS_PASSWORD", "PS3838_PASSWORD")
+    ao_odds_format = _clean_env_value(os.getenv("ASIANODDS_ODDS_FORMAT")) or "00"  # 00=Decimal, MY=Malaysian, HK=Hong Kong
+    ao_bookies = _clean_env_value(os.getenv("ASIANODDS_BOOKIES")) or "ALL"
+    ao_api_login_url = _first_env_value("ASIANODDS_API_LOGIN_URL", "ASIANODDS_API_BASE_URL")
 
     # --- Validate Telegram credentials ---
     if not api_id_str or not api_id_str.isdigit() or not api_hash:
@@ -165,14 +269,14 @@ def load_env() -> AppEnv:
     # --- Print debug info (mask sensitive data) ---
     print("✅ Environment variables loaded successfully!")
     print(f"  API_ID: {api_id}")
-    print(f"  API_HASH: {'*' * len(api_hash)}")
+    print(f"  API_HASH: {_SECRET_MASK}")
     print(f"  TELEGRAM_CHANNEL (Listener): {channel or '(not set)'}")
     def _collect_channels(*raw_sources: str) -> List[str]:
         channels: List[str] = []
         for raw in raw_sources:
             if not raw:
                 continue
-            for ch in re.split(r"[,\s]+", raw):
+            for ch in _split_channel_entries(raw):
                 ch = _normalize_channel_identifier(ch)
                 if not ch or ch == "@":
                     continue
@@ -189,7 +293,7 @@ def load_env() -> AppEnv:
 
     print(f"  LISTENER_CHANNELS (Additional): {', '.join(listener_channels) if listener_channels else '(not set)'}")
     print(f"  ASIANODDS_USERNAME: {ao_user}")
-    print(f"  ASIANODDS_PASSWORD: {'*' * len(ao_pass)}")
+    print(f"  ASIANODDS_PASSWORD: {_SECRET_MASK}")
     if len(ao_pass) == 32 and re.fullmatch(r"[0-9a-fA-F]{32}", ao_pass):
         print(
             "  ⚠️ ASIANODDS_PASSWORD looks like an MD5 hash. "

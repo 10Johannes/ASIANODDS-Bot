@@ -1,3 +1,4 @@
+import copy
 """§3.3 F33 — the odds-tolerance check is defeatable.
 
 The plan's change list:
@@ -14,6 +15,7 @@ after. ``measure_m17()`` is the §3.3 metric: PlaceBet calls at below-tolerance
 (or unevaluable) odds must be 0 under fault injection.
 """
 import asyncio
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -73,7 +75,7 @@ class _ManualPatch:
 
 
 def _cfg(**overrides) -> Dict[str, Any]:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg.update(overrides)
     return cfg
 
@@ -128,7 +130,7 @@ class LadderRun:
         async def fake_log(message: str) -> None:
             self.sink.append(str(message))
 
-        async def fake_refresh(client_api, bet_info, cfg) -> bool:
+        async def fake_refresh(client_api, bet_info, cfg, **_kwargs) -> bool:
             return True
 
         patch.setattr(tb, "log_message", fake_log)
@@ -146,6 +148,11 @@ class LadderRun:
             return ("accepted", {"Status": "Accepted"})
 
         patch.setattr(tb, "_poll_placement_acceptance", fake_poll)
+
+        async def fake_attempt_guard(client_api, resolved_bet, cfg):
+            return GuardResult.CLEAR
+
+        patch.setattr(tb, "_guard_placement_attempt", fake_attempt_guard)
 
         if payload_factory is not None:
             patch.setattr(tb, "build_place_bet_payload", payload_factory)
@@ -284,6 +291,43 @@ class TestAsFiniteOdds:
 
 
 class TestRetryLadderTolerance:
+    def test_ladder_raises_to_bookie_minimum_before_retry(self, monkeypatch):
+        run = LadderRun(monkeypatch)
+        returned = run.run(
+            _resolved(
+                tipster="tiger",
+                stake=15.0,
+                min_stake=22,
+                max_stake=1000,
+                currency="EUR",
+            ),
+            _cfg(
+                odds_tolerance=0.05,
+                tipster_settings={"tiger": {"raise_to_bookie_minimum": True}},
+            ),
+        )
+        assert returned is True
+        assert run.place_calls[0]["stake"] == 22
+
+    def test_ladder_skips_below_bookie_minimum_for_non_tiger(self, monkeypatch):
+        run = LadderRun(monkeypatch)
+        returned = run.run(
+            _resolved(
+                tipster="someone",
+                stake=15.0,
+                min_stake=22,
+                max_stake=1000,
+                currency="EUR",
+            ),
+            _cfg(
+                odds_tolerance=0.05,
+                tipster_settings={"someone": {"raise_to_bookie_minimum": False}},
+            ),
+        )
+        assert returned is False
+        assert run.place_calls == []
+        assert any("minimum" in m for m in run.sink)
+
     def test_payload_builder_raise_is_a_skip_never_places(self, monkeypatch):
         """F33 regression: a raising payload builder used to vanish inside
         ``except (ValueError, TypeError, Exception): pass`` and the bet was placed."""
@@ -420,6 +464,270 @@ class TestImmediateTolerance:
         run.run(_resolved(api_odds=None), _cfg(odds_tolerance=0.05))
         assert run.place_calls == []
         assert any("too far below tip odds" in m for m in run.sink)
+
+
+class TestImmediateBookieLimits:
+    def test_accepted_odds_below_tolerance_alerts(self, monkeypatch):
+        logs = []
+
+        async def fake_log(message):
+            logs.append(str(message))
+
+        monkeypatch.setattr(tb, "log_message", fake_log)
+        asyncio.run(
+            tb._check_accepted_odds(
+                {"odds": 1.91, "api_odds": 1.90, "odds_tolerance": 0.05},
+                {"Odds": 1.80},
+            )
+        )
+        assert any("below tip odds" in m for m in logs)
+
+    def test_accepted_odds_lower_within_tolerance_stays_console(
+        self, monkeypatch, caplog
+    ):
+        logs = []
+
+        async def fake_log(message):
+            logs.append(str(message))
+
+        monkeypatch.setattr(tb, "log_message", fake_log)
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(
+                tb._check_accepted_odds(
+                    {"odds": 1.91, "api_odds": 1.90, "odds_tolerance": 0.05},
+                    {"Odds": 1.88},
+                )
+            )
+        assert logs == []
+        assert "below best checked" in caplog.text
+
+    def test_accepted_odds_at_best_does_not_alert(self, monkeypatch):
+        logs = []
+
+        async def fake_log(message):
+            logs.append(str(message))
+
+        monkeypatch.setattr(tb, "log_message", fake_log)
+        asyncio.run(
+            tb._check_accepted_odds(
+                {"odds": 1.91, "api_odds": 1.90, "odds_tolerance": 0.05},
+                {"Odds": 1.90},
+            )
+        )
+        assert logs == []
+
+    def test_below_bookie_minimum_raises_stake_for_tiger(self, monkeypatch):
+        run = ImmediateRun(monkeypatch)
+        run.run(
+            _resolved(
+                tipster="tiger",
+                stake=15.0,
+                min_stake=22,
+                max_stake=1000,
+                preferred_bookie="PIN",
+                currency="EUR",
+            ),
+            _cfg(
+                odds_tolerance=0.05,
+                tipster_settings={"tiger": {"raise_to_bookie_minimum": True}},
+            ),
+        )
+        assert len(run.place_calls) == 1
+        assert run.place_calls[0]["stake"] == 22
+        assert any("raised stake" in m.lower() for m in run.sink)
+
+    def test_below_bookie_minimum_skips_for_non_tiger(self, monkeypatch):
+        captured = {}
+        monkeypatch.setattr(
+            tb,
+            "_finalize_placement_outcome",
+            lambda *a, **k: captured.update(k),
+        )
+        run = ImmediateRun(monkeypatch)
+        run.run(
+            _resolved(
+                tipster="someone",
+                stake=15.0,
+                min_stake=22,
+                max_stake=1000,
+                preferred_bookie="PIN",
+                currency="EUR",
+            ),
+            _cfg(
+                odds_tolerance=0.05,
+                tipster_settings={"someone": {"raise_to_bookie_minimum": False}},
+            ),
+        )
+        assert run.place_calls == []
+        assert any("minimum" in m and "22" in m for m in run.sink)
+        assert captured.get("reaction") == tb.REACTION_SKIPPED
+
+    def test_above_bookie_maximum_skips(self, monkeypatch):
+        run = ImmediateRun(monkeypatch)
+        run.run(
+            _resolved(
+                tipster="tiger",
+                stake=1500.0,
+                min_stake=1,
+                max_stake=1000,
+                preferred_bookie="PIN",
+                currency="EUR",
+            ),
+            _cfg(
+                odds_tolerance=0.05,
+                tipster_settings={"tiger": {"raise_to_bookie_minimum": True}},
+            ),
+        )
+        assert run.place_calls == []
+        assert any("maximum" in m and "1000" in m for m in run.sink)
+
+    def test_minimum_above_maximum_skips(self, monkeypatch):
+        run = ImmediateRun(monkeypatch)
+        run.run(
+            _resolved(
+                tipster="tiger",
+                stake=15.0,
+                min_stake=100,
+                max_stake=50,
+                preferred_bookie="PIN",
+                currency="EUR",
+            ),
+            _cfg(
+                odds_tolerance=0.05,
+                tipster_settings={"tiger": {"raise_to_bookie_minimum": True}},
+            ),
+        )
+        assert run.place_calls == []
+        assert any("exceeds" in m for m in run.sink)
+
+    def test_envelope_ignores_bad_odds_bookie(self, monkeypatch):
+        run = ImmediateRun(monkeypatch)
+        run.run(
+            _resolved(
+                tipster="tiger",
+                stake=15.0,
+                odds=1.91,
+                api_odds=1.883,
+                odds_tolerance=0.05,
+                min_stake=4,
+                max_stake=1000,
+                preferred_bookie="SBT",
+                currency="EUR",
+                placement_data=[
+                    {
+                        "Bookie": "SBT",
+                        "MinimumAmount": 4,
+                        "MaximumAmount": 183,
+                        "Odds": 1.883,
+                        "Rejected": False,
+                    },
+                    {
+                        "Bookie": "PIN",
+                        "MinimumAmount": 22,
+                        "MaximumAmount": 989,
+                        "Odds": 1.84,
+                        "Rejected": False,
+                    },
+                ],
+            ),
+            _cfg(
+                odds_tolerance=0.05,
+                tipster_settings={"tiger": {"raise_to_bookie_minimum": True}},
+            ),
+        )
+        assert len(run.place_calls) == 1
+        assert run.place_calls[0]["stake"] == 15.0
+
+    def test_all_bookie_max_minimum_raises(self, monkeypatch):
+        run = ImmediateRun(monkeypatch)
+        run.run(
+            _resolved(
+                tipster="tiger",
+                stake=15.0,
+                min_stake=4,
+                max_stake=1000,
+                preferred_bookie="SBT",
+                currency="EUR",
+                placement_data=[
+                    {
+                        "Bookie": "SBT",
+                        "MinimumAmount": 4,
+                        "MaximumAmount": 183,
+                        "Odds": 1.883,
+                        "Rejected": False,
+                    },
+                    {
+                        "Bookie": "PIN",
+                        "MinimumAmount": 22,
+                        "MaximumAmount": 989,
+                        "Odds": 1.84,
+                        "Rejected": False,
+                    },
+                ],
+            ),
+            _cfg(
+                odds_tolerance=0.05,
+                tipster_settings={"tiger": {"raise_to_bookie_minimum": True}},
+            ),
+        )
+        assert len(run.place_calls) == 1
+        assert run.place_calls[0]["stake"] == 22
+
+    def test_all_bookie_lowest_maximum_skips(self, monkeypatch):
+        run = ImmediateRun(monkeypatch)
+        run.run(
+            _resolved(
+                tipster="tiger",
+                stake=15.0,
+                min_stake=1,
+                max_stake=1000,
+                preferred_bookie="SBT",
+                currency="EUR",
+                placement_data=[
+                    {
+                        "Bookie": "SBT",
+                        "MinimumAmount": 1,
+                        "MaximumAmount": 183,
+                        "Odds": 1.883,
+                        "Rejected": False,
+                    },
+                    {
+                        "Bookie": "LOWMAX",
+                        "MinimumAmount": 1,
+                        "MaximumAmount": 10,
+                        "Odds": 1.80,
+                        "Rejected": False,
+                    },
+                ],
+            ),
+            _cfg(
+                odds_tolerance=0.05,
+                tipster_settings={"tiger": {"raise_to_bookie_minimum": True}},
+            ),
+        )
+        assert run.place_calls == []
+        assert any("LOWMAX" in m and "10" in m for m in run.sink)
+
+    def test_within_bookie_limits_places(self, monkeypatch):
+        run = ImmediateRun(monkeypatch)
+        run.run(
+            _resolved(
+                tipster="tiger",
+                stake=5.0,
+                min_stake=1,
+                max_stake=1000,
+                preferred_bookie="PIN",
+                currency="EUR",
+            ),
+            _cfg(
+                odds_tolerance=0.05,
+                tipster_settings={"tiger": {"raise_to_bookie_minimum": True}},
+            ),
+        )
+        assert len(run.place_calls) == 1
+        assert run.place_calls[0]["stake"] == 5.0
+
+
 
     def test_below_tolerance_skips(self, monkeypatch):
         run = ImmediateRun(monkeypatch)

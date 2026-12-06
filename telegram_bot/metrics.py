@@ -181,6 +181,10 @@ class RequestMetrics:
         # unreadable, and (since F43) that the bot forced itself into dry-run
         # rather than resume live betting on unverified stakes.
         self._config_load_failures = 0
+        # M23 context: when the last failure happened. A cumulative count alone
+        # cannot distinguish "broken right now" from "failed once yesterday and
+        # has since recovered", which are completely different operator actions.
+        self._last_config_failure_ts: Optional[float] = None
         # M19: balance gates that could not read the account balance. Target is
         # ~zero. A non-zero value means the bet was skipped as "balance could
         # not be determined" instead of being misdiagnosed as "Insufficient".
@@ -269,6 +273,7 @@ class RequestMetrics:
         try:
             with self._lock:
                 self._config_load_failures += 1
+                self._last_config_failure_ts = time.time()
         except Exception:
             pass
 
@@ -313,6 +318,7 @@ class RequestMetrics:
     # -- reading ---------------------------------------------------------
 
     def snapshot(self) -> Dict[str, Any]:
+        now = time.time()
         with self._lock:
             endpoints: Dict[str, Dict[str, Any]] = {}
             total_requests = 0
@@ -353,6 +359,12 @@ class RequestMetrics:
                     "bytes_out": total_bytes_out,
                     "state_writes": self._state_writes,
                     "config_load_failures": self._config_load_failures,
+                    "last_config_failure_age_seconds": (
+                        None
+                        if self._last_config_failure_ts is None
+                        else round(max(0.0, now - self._last_config_failure_ts), 1)
+                    ),
+                    "config_trusted": _config_is_trusted(),
                     "balance_undetermined": self._balance_undetermined,
                 },
                 "endpoints": dict(
@@ -380,6 +392,7 @@ class RequestMetrics:
             self._state_writes = 0
             self._unusable_placements = 0
             self._config_load_failures = 0
+            self._last_config_failure_ts = None
             self._balance_undetermined = 0
             self._max_stall_ms = 0.0
             self._stall_samples = 0
@@ -652,6 +665,24 @@ class EventLoopStallMonitor:
 # --- reporting --------------------------------------------------------------
 
 
+def _config_is_trusted() -> bool:
+    """Check the *current* config.json trust state without recording a failure.
+
+    ``config._load_config_payload`` is deliberately not used here: it calls the
+    M23 recorder, so asking ``/metrics`` for a health line would inflate the very
+    metric being displayed. ``read_json_or`` applies the same trust rule (dict =
+    usable, None = unreadable) with no side effects. A late import avoids the
+    metrics -> config -> metrics cycle at module load.
+    """
+    try:
+        from . import config as config_mod
+        from .atomic_io import read_json_or
+
+        return read_json_or(config_mod.CONFIG_FILE, None) is not None
+    except Exception:
+        return False
+
+
 def format_report(snap: Optional[Dict[str, Any]] = None) -> str:
     """Human-readable ``/metrics`` body.
 
@@ -680,10 +711,26 @@ def format_report(snap: Optional[Dict[str, Any]] = None) -> str:
     # operator must notice, not a statistic.
     config_failures = totals.get("config_load_failures", 0)
     if config_failures:
+        age = totals.get("last_config_failure_age_seconds")
+        age_text = "unknown age" if age is None else f"last {age}s ago"
+        trusted = totals.get("config_trusted")
+        if trusted is False:
+            status = (
+                "config.json is STILL unreadable. Bets are suppressed "
+                "(dry-run forced on); run /showconfig and repair the file."
+            )
+        elif trusted is True:
+            status = (
+                "config.json is readable again — verify /showconfig before "
+                "turning dry-run off; the earlier failure is still recorded."
+            )
+        else:
+            status = (
+                "current trust state is unknown; check /showconfig before "
+                "re-enabling live betting."
+            )
         lines.append(
-            f"⚠️ CONFIG LOAD FAILURES: {config_failures} — config.json was "
-            f"unreadable. Bets are suppressed (dry-run forced on) until it is "
-            f"fixed. Run /showconfig and repair the file."
+            f"⚠️ CONFIG LOAD FAILURES: {config_failures} ({age_text}) — {status}"
         )
         lines.append("")
 
@@ -714,8 +761,23 @@ def format_report(snap: Optional[Dict[str, Any]] = None) -> str:
         if len(endpoints) > 15:
             lines.append(f"  ... and {len(endpoints) - 15} more endpoints")
 
-    lines.append("")
+    window = data["placement_latency_ms"].get("window", _LATENCY_WINDOW)
+    truncated_endpoints = [
+        name
+        for name, stats in endpoints.items()
+        if stats.get("window_truncated")
+    ]
     placement = data["placement_latency_ms"]
+    placement_truncated = placement.get("count", 0) >= window
+    if truncated_endpoints or placement_truncated:
+        lines.append("")
+        lines.append(
+            f"ℹ️ Latencies use a rolling window of {window} samples; older values "
+            f"are discarded. Truncated: {len(truncated_endpoints)} endpoint(s)"
+            + (" and placement latency" if placement_truncated else "") + "."
+        )
+
+    lines.append("")
     lines.append(
         f"Placement latency (M9): n={placement['count']} "
         f"p50={placement['p50']}ms p95={placement['p95']}ms max={placement['max']}ms"

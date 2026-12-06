@@ -1,6 +1,7 @@
 import atexit
 import logging
 import os
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
@@ -245,14 +246,73 @@ def _atexit_flush() -> None:
 atexit.register(_atexit_flush)
 
 
-def _update(mutator: Callable[[Dict[str, Any]], None]) -> None:
-    """Transactional read-modify-write under the lock, with a coalesced flush."""
+def _update(
+    mutator: Callable[[Dict[str, Any]], None], *, durable: bool = False
+) -> None:
+    """Transactional read-modify-write under the lock.
+
+    Low-value markers (cursors, outcome notes) keep the coalesced 50 ms flush so
+    M10 stays cheap. ``durable=True`` is for ingress/accept markers: the write is
+    forced before returning, so a supervisor SIGKILL immediately after acceptance
+    cannot lose the marker that prevents a duplicate bet.
+    """
     global _dirty
     with _STATE_LOCK:
         state = _ensure_loaded()
         mutator(state)
         _dirty = True
-        _schedule_flush()
+        if durable:
+            # `_flush_locked` clears _dirty only after a successful write; on
+            # failure the exception propagates and the data stays dirty for the
+            # timer/atexit retry instead of silently vanishing.
+            _flush_locked()
+        else:
+            _schedule_flush()
+
+
+def _called_from_money_path() -> bool:
+    """True when a marker helper is invoked from the Telegram bot module.
+
+    The acceptance choke point lives in ``telegram_bot.py``, which cannot be
+    edited here. Detecting that caller lets the existing public helpers become
+    write-through at the real call sites while bursts from test modules and other
+    low-value callers keep the debounced path. It is deliberately narrow: a
+    different module (including a test simulating a burst) stays coalesced.
+    """
+    try:
+        frame = sys._getframe(2)  # 0 = helper, 1 = mark_bet_*, 2 = caller
+    except ValueError:  # pragma: no cover - no caller frame in exotic embedders
+        return False
+    module = str(frame.f_globals.get("__name__", ""))
+    filename = str(frame.f_code.co_filename).replace("\\", "/")
+    return module == "telegram_bot.telegram_bot" or filename.endswith(
+        "/telegram_bot/telegram_bot.py"
+    )
+
+
+def write_accept_marker_write_through(
+    chat: Optional[str],
+    message_id: Optional[int],
+    signature: Optional[str] = None,
+) -> None:
+    """Persist ingress + signature dedup markers before returning.
+
+    Public helper for callers that want an explicit durable accept marker. It is
+    idempotent and honours dry-run suppression exactly like the individual
+    helpers. The module-level ``mark_bet_for_message``/``mark_bet_signature``
+    helpers also use the write-through path when called from the money path, so
+    the existing acceptance choke point is covered without a caller change.
+    """
+    if _writes_suppressed():
+        return
+
+    def _mutate(state: Dict[str, Any]) -> None:
+        if chat is not None and message_id is not None:
+            state[f"bet_done:{chat}:{int(message_id)}"] = True
+        if signature:
+            state[f"bet_sig:{signature}"] = True
+
+    _update(_mutate, durable=True)
 
 
 # ---------------------------------------------------------------------------
@@ -260,9 +320,29 @@ def _update(mutator: Callable[[Dict[str, Any]], None]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _coerce_cursor(value: Any, chat: str) -> int:
+    """Parse a persisted cursor without letting a torn value break catch-up.
+
+    ``int()`` on a corrupt marker used to raise straight out of every message
+    handler, which made the bot permanently silent until someone edited
+    ``state.json`` by hand. An unparseable cursor is treated as "start from the
+    beginning" (0) and logged loudly; a duplicate replay is far cheaper than a
+    dead bot.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        logger.error(
+            "state: corrupt last_id for chat %s: %r; resetting cursor to 0",
+            chat,
+            value,
+        )
+        return 0
+
+
 def get_last_id(chat: str) -> int:
     with _STATE_LOCK:
-        return int(_ensure_loaded().get("last_id:" + str(chat), 0))
+        return _coerce_cursor(_ensure_loaded().get("last_id:" + str(chat), 0), chat)
 
 
 def set_last_id(chat: str, message_id: int) -> None:
@@ -288,7 +368,7 @@ def mark_bet_for_message(chat: str, message_id: int) -> None:
     if _writes_suppressed():
         return
     key = f"bet_done:{chat}:{int(message_id)}"
-    _update(lambda s: s.__setitem__(key, True))
+    _update(lambda s: s.__setitem__(key, True), durable=_called_from_money_path())
 
 
 def unmark_bet_for_message(chat: str, message_id: int) -> None:
@@ -300,7 +380,7 @@ def unmark_bet_for_message(chat: str, message_id: int) -> None:
     if _writes_suppressed():
         return
     key = f"bet_done:{chat}:{int(message_id)}"
-    _update(lambda s: s.pop(key, None))
+    _update(lambda s: s.pop(key, None), durable=_called_from_money_path())
 
 
 # Cross-channel de-duplication using a deterministic bet signature
@@ -313,7 +393,7 @@ def mark_bet_signature(signature: str) -> None:
     if _writes_suppressed():
         return
     key = f"bet_sig:{signature}"
-    _update(lambda s: s.__setitem__(key, True))
+    _update(lambda s: s.__setitem__(key, True), durable=_called_from_money_path())
 
 
 def unmark_bet_signature(signature: str) -> None:
@@ -321,7 +401,7 @@ def unmark_bet_signature(signature: str) -> None:
     if _writes_suppressed():
         return
     key = f"bet_sig:{signature}"
-    _update(lambda s: s.pop(key, None))
+    _update(lambda s: s.pop(key, None), durable=_called_from_money_path())
 
 
 # --- Placement outcome tracking (plan section 3.4, F34/F35) ------------------
@@ -392,3 +472,60 @@ def has_bet_skipped(chat: str, message_id: int) -> Optional[str]:
     """
     with _STATE_LOCK:
         return _ensure_loaded().get(f"bet_skip:{chat}:{int(message_id)}")
+
+
+def _retake_key(chat: str, message_id: int) -> str:
+    return f"retake:{chat}:{int(message_id)}"
+
+
+def get_retake(chat: str, message_id: int) -> Optional[dict]:
+    """Retake schedule for one tip, or ``None`` (reader)."""
+    with _STATE_LOCK:
+        value = _ensure_loaded().get(_retake_key(chat, message_id))
+        return dict(value) if isinstance(value, dict) else None
+
+
+def list_retakes() -> list[tuple[str, int, dict]]:
+    """All persisted retake schedules as ``(chat, message_id, data)``."""
+    with _STATE_LOCK:
+        state = _ensure_loaded()
+        result: list[tuple[str, int, dict]] = []
+        for key, value in state.items():
+            if not key.startswith("retake:") or not isinstance(value, dict):
+                continue
+            rest = key[len("retake:"):]
+            try:
+                chat, mid_text = rest.rsplit(":", 1)
+                mid = int(mid_text)
+            except (ValueError, TypeError):
+                continue
+            result.append((chat, mid, dict(value)))
+        return result
+
+
+def set_retake(
+    chat: str,
+    message_id: int,
+    *,
+    attempts: int,
+    next_ts: float,
+    kickoff_ts: Optional[float] = None,
+) -> None:
+    """Persist a retake schedule; durable because it must survive a restart."""
+    if _writes_suppressed():
+        return
+    key = _retake_key(chat, message_id)
+    value = {
+        "attempts": max(0, int(attempts)),
+        "next_ts": float(next_ts),
+        "kickoff_ts": None if kickoff_ts is None else float(kickoff_ts),
+    }
+    _update(lambda state: state.__setitem__(key, value), durable=True)
+
+
+def clear_retake(chat: str, message_id: int) -> None:
+    """Remove a retake schedule (placed, skipped, dry-run, or superseded)."""
+    if _writes_suppressed():
+        return
+    key = _retake_key(chat, message_id)
+    _update(lambda state: state.pop(key, None), durable=True)

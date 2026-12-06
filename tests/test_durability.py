@@ -30,6 +30,7 @@ skipped/failed** (M8 = 0 lost per 1,000 tips).
 Run: python -m pytest tests/test_durability.py -q
 """
 from __future__ import annotations
+import copy
 
 import asyncio
 import os
@@ -377,7 +378,7 @@ def test_crash_recovery_requeues_the_tip_and_refreshes_pending(monkeypatch):
 def test_recovered_tip_already_on_the_book_is_not_placed_twice(monkeypatch):
     """Kill between place and mark: the re-queue runs the real duplicate guard,
     which marks + closes the record without a second PlaceBet."""
-    cfg_dict = dict(DEFAULT_CONFIG)
+    cfg_dict = copy.deepcopy(DEFAULT_CONFIG)
     cfg_dict.update(
         bet_queue_enabled=True,
         bet_queue_max_size=10,

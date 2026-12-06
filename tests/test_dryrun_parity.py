@@ -13,6 +13,7 @@ measurement taken through it is untrustworthy.
 Run: python -m pytest tests/test_dryrun_parity.py -q
 """
 from __future__ import annotations
+import copy
 
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -112,7 +113,7 @@ def _run_case(
     about the decision, and driving the full handler would drag in the Telegram
     client, the queue, and the sleep-based retry ladders.
     """
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["placement_dry_run"] = dry
 
     if dry:

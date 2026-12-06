@@ -30,6 +30,7 @@ corpus (Phase 2), so they are recorded as null rather than guessed:
                  inline definitions govern -- see the plan's §11 notes)
 """
 from __future__ import annotations
+import copy
 
 import asyncio
 import json
@@ -227,7 +228,7 @@ def measure_parser_throughput() -> Dict[str, Any]:
     # failed to parse, which would have made the throughput baseline meaningless.
     from tests.test_parser import BET2INVEST_SPREAD_TIP, FR_PARI_ML_TIP, OFFICIALPLAY_ML_TIP
 
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     tips = [OFFICIALPLAY_ML_TIP, BET2INVEST_SPREAD_TIP, FR_PARI_ML_TIP]
     iterations = 200
     start = time.perf_counter()

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional
 
 from openpyxl import Workbook
 
@@ -29,6 +31,46 @@ DEFAULT_COLUMNS: List[str] = [
     "uniqueRequestId",
     "channel",
 ]
+
+# The API has shipped the profit field under all three spellings. Totals that
+# only look at ``winLoss`` silently dropped every row when a payload used the raw
+# or normalized variant, so all three are equivalent inputs here.
+_WINLOSS_KEYS = ("WinLoss", "win_loss", "winLoss")
+
+
+def _extract_winloss(bet: Dict[str, Any]) -> Optional[float]:
+    """Return the first present profit value as a float, or ``None`` if absent."""
+    for key in _WINLOSS_KEYS:
+        if key in bet:
+            try:
+                return float(bet[key])
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+    return None
+
+
+def _atomic_save_workbook(wb: Workbook, path: Path) -> None:
+    """Save via a unique sibling temp file and ``os.replace``.
+
+    ``wb.save(path)`` truncates the destination in place, so an interrupted
+    export left a torn .xlsx where a previous good report used to be. Staging in
+    the same directory keeps the replace atomic on both Windows and POSIX.
+    """
+    fd, tmp = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".xlsx", dir=str(path.parent)
+    )
+    os.close(fd)
+    try:
+        wb.save(tmp)
+        with open(tmp, "r+b") as handle:
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _resolve_columns(bets: Iterable[Dict[str, Any]]) -> List[str]:
@@ -74,17 +116,18 @@ def export_bets_to_excel(bets: List[Dict[str, Any]], file_path: str) -> str:
         for bet in bets:
             row = []
             for column in columns:
-                value = bet.get(column, "")
-                row.append(_normalize_cell(value))
-                if column == "winLoss":
-                    try:
-                        winloss_values.append(float(value))
-                    except (TypeError, ValueError):
-                        winloss_values.append(0.0)
+                row.append(_normalize_cell(bet.get(column, "")))
             ws.append(row)
+            value = _extract_winloss(bet)
+            if value is not None:
+                winloss_values.append(value)
 
-        winloss_idx = columns.index("winLoss") if "winLoss" in columns else -1
-        if winloss_idx >= 0 and winloss_values:
+        # Prefer the column that actually exists in the payload so the summary
+        # sits next to the values it describes; ``winLoss`` remains the fallback
+        # for the legacy/default shape.
+        winloss_column = next((key for key in _WINLOSS_KEYS if key in columns), None)
+        if winloss_column is not None and winloss_values:
+            winloss_idx = columns.index(winloss_column)
             total_loss = sum(v for v in winloss_values if v < 0)
             total_win = sum(v for v in winloss_values if v > 0)
             total_sum = sum(winloss_values)
@@ -100,6 +143,6 @@ def export_bets_to_excel(bets: List[Dict[str, Any]], file_path: str) -> str:
                 summary_row[winloss_idx] = round(value, 2)
                 ws.append(summary_row)
 
-    wb.save(path)
+    _atomic_save_workbook(wb, path)
     return str(path)
 

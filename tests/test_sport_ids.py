@@ -15,6 +15,7 @@ to fail so the fallback path is the one exercised, and assert the parser and the
 command agree name for name -- including end-to-end through a parsed tip.
 """
 from __future__ import annotations
+import copy
 
 import sys
 from pathlib import Path
@@ -142,7 +143,7 @@ def _officialplay(emoji, sport_word, home, away, title, line):
 
 
 def _cfg():
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["tipster_settings"] = {}
     cfg["api_sport_ids"] = {}
     return cfg

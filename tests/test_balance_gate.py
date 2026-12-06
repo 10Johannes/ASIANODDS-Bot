@@ -15,6 +15,7 @@ remain. Fix: a dedicated ``min_remaining_balance`` key, default ``0.0``
 Run:  python -m pytest tests/test_balance_gate.py
 """
 from __future__ import annotations
+import copy
 
 import asyncio
 import sys
@@ -70,7 +71,7 @@ class _ScriptedBalanceClient:
 
 
 def _cfg(**overrides: Any) -> Dict[str, Any]:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg.update(overrides)
     return cfg
 

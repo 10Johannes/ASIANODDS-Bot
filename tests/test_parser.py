@@ -1,3 +1,4 @@
+import copy
 """Parser regression tests.
 
 Locks the exact Bet2Invest / OfficialPlay tip format so future parser edits
@@ -9,11 +10,12 @@ or:  python tests/test_parser.py
 import os
 import sys
 import unittest
-from datetime import date, timedelta
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir)))
 
 from telegram_bot.config import DEFAULT_CONFIG
+from telegram_bot.match_dates import infer_match_date
 from telegram_bot.parser import parse_bet_message
 
 
@@ -47,19 +49,16 @@ FR_PARI_ML_TIP = """🎾 Tennis • 📅 Pre-match
 
 
 def _cfg() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["tipster_settings"] = {}
     cfg["api_sport_ids"] = {}
     return cfg
 
 
 def _expected_match_date_for_aug15() -> str:
-    """Replicate the parser's no-year weekday rollover rule."""
-    today = date.today()
-    candidate = date(today.year, 8, 15)
-    if candidate < today - timedelta(days=60):
-        candidate = date(today.year + 1, 8, 15)
-    return candidate.isoformat()
+    """Replicate the parser's closest-year rule for a no-year tip."""
+    today = datetime.now(timezone.utc).date()
+    return infer_match_date(8, 15, today).isoformat()
 
 
 class TestBet2InvestOfficialPlayFormat(unittest.TestCase):

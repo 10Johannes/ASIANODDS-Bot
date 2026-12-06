@@ -1,8 +1,37 @@
-from typing import Any, Optional
+from __future__ import annotations
+
 import asyncio
+import atexit
 import logging
+import sys
 import time
 from logging.handlers import RotatingFileHandler
+from typing import Any, Optional
+
+# Operational messages go through the logging module. A dedicated handler that
+# resolves ``sys.stdout`` at emit time keeps the historical console copy (tests
+# and service managers capture stdout) without a bare ``print`` call or a stale
+# stream reference captured before pytest's capsys replaced it.
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+logger.propagate = False  # setup_logging's root handler must not duplicate lines
+
+
+class _StdoutHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            stream = sys.stdout
+            stream.write(self.format(record) + "\n")
+            stream.flush()
+        except Exception:
+            self.handleError(record)
+
+
+if not any(getattr(h, "_logger_stdout_handler", False) for h in logger.handlers):
+    _handler = _StdoutHandler()
+    _handler.setFormatter(logging.Formatter("%(message)s"))
+    setattr(_handler, "_logger_stdout_handler", True)
+    logger.addHandler(_handler)
 
 # This will be set by the bot at runtime to avoid circular deps
 async_log_sink = None
@@ -10,6 +39,14 @@ async_log_sink = None
 # F25 (plan section 7.2): how long identical messages coalesce before being
 # delivered once with a repeat count. Module-level so a test can zero it.
 _COALESCE_DELAY = 3.0
+
+# A failed Telegram delivery must not silently erase the message. Retry a small
+# number of times, then log the full text at ERROR so the loss is operator-visible.
+_MAX_SEND_ATTEMPTS = 3
+
+# Tasks spawned here are registered with the bot's task registry when it is
+# importable (F5), and kept locally otherwise so shutdown can cancel them.
+_FLUSH_TASKS: set[asyncio.Task] = set()
 
 # Marks the handlers ``setup_logging`` installs, so re-configuring replaces them
 # instead of stacking duplicates, and a test can remove exactly ours.
@@ -94,55 +131,160 @@ def format_bet_context(bet_info: Optional[dict[str, Any]]) -> str:
     return f"[{' | '.join(parts)}]"
 
 
+def _render(entry: dict[str, Any]) -> str:
+    message = str(entry.get("message", ""))
+    count = int(entry.get("count", 1))
+    if count <= 1:
+        return message
+    return f"{message}\n\n(Repeated {count} times)"
+
+
+def _on_flush_done(task: asyncio.Task) -> None:
+    _FLUSH_TASKS.discard(task)
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except Exception:  # pragma: no cover - defensive
+        return
+    if exc is not None:
+        logger.error("Coalesced log flush task failed: %s", exc)
+
+
+def _spawn_flush(coro: Any) -> Any:
+    """Register a flush task with the bot registry when one is available.
+
+    ``telegram_bot.py`` owns the F5 task registry but imports this module, so the
+    import has to be late or it would be circular.
+    """
+    try:
+        from . import telegram_bot as bot_mod
+
+        spawn = getattr(bot_mod, "spawn_background", None)
+        if callable(spawn):
+            return spawn(coro)
+    except Exception as exc:
+        logger.debug("task registry unavailable for log flush: %s", exc)
+
+    task = asyncio.create_task(coro)
+    _FLUSH_TASKS.add(task)
+    task.add_done_callback(_on_flush_done)
+    return task
+
+
+async def _deliver(entry: dict[str, Any], key: str, delay: float) -> None:
+    await asyncio.sleep(delay)
+    ent = _pending.pop(key, None)
+    if not ent:
+        return
+    text = _render(ent)
+    sink = async_log_sink
+    if sink is None:
+        logger.warning("No Telegram log sink; console copy only: %s", text)
+        return
+    try:
+        await sink(text)
+    except Exception as exc:
+        attempts = int(ent.get("attempts", 0)) + 1
+        logger.warning(
+            "Failed to send coalesced log to Telegram (attempt %d): %s", attempts, exc
+        )
+        if attempts <= _MAX_SEND_ATTEMPTS:
+            ent["attempts"] = attempts
+            _pending[key] = ent
+            # Keep the retry short; an operator waiting on an alert should not
+            # wait the full coalescing window again.
+            _spawn_flush(_deliver(key, key, min(delay, 0.5)))
+        else:
+            # Explicit at ERROR: never drop a pending operational message quietly.
+            logger.error("Dropping unsent log message after %d attempts: %s", attempts, text)
+
+
+def _send_now(entry: dict[str, Any]) -> bool:
+    """Best-effort synchronous delivery (used when no event loop is running)."""
+    text = _render(entry)
+    if async_log_sink is None:
+        logger.warning("No Telegram log sink; console copy only: %s", text)
+        return True
+
+    async def _send() -> None:
+        await async_log_sink(text)
+
+    try:
+        asyncio.run(_send())
+        return True
+    except RuntimeError:
+        # A loop is already running (or was closed underneath us); do not block
+        # shutdown on it, but leave an unmistakable record of the unsent text.
+        logger.error("Unsent log message (event loop unavailable): %s", text)
+        return False
+    except Exception as exc:
+        logger.error("Failed to flush log message at shutdown: %s: %s", text, exc)
+        return False
+
+
+def flush_pending_logs() -> None:
+    """Deliver any coalesced messages still pending, e.g. during shutdown."""
+    for task in list(_FLUSH_TASKS):
+        task.cancel()
+    _FLUSH_TASKS.clear()
+    if not _pending:
+        return
+    entries = list(_pending.items())
+    _pending.clear()
+    for _key, entry in entries:
+        _send_now(entry)
+
+
+atexit.register(flush_pending_logs)
+
+
 async def log_message(message: str) -> None:
-    """Print and send a log message via the configured async sink.
+    """Log *message* and send it via the configured async sink.
 
     Identical messages sent repeatedly within a short window are coalesced
     and delivered once with a repeat count to avoid flooding the chat.
+    Every operational line goes through the module logger first, so the console
+    and log file see it even if Telegram is unavailable.
     """
-    print(message)
+    text = str(message)
+    logger.info(text)
     if async_log_sink is None:
         return
 
-    key = (message or "").strip()
+    key = text.strip()
     if not key:
         try:
-            await async_log_sink(message)
+            await async_log_sink(text)
         except Exception as exc:
-            print(f"⚠️ Failed to send log to Telegram: {exc}")
+            logger.warning("Failed to send log to Telegram: %s", exc)
+            _send_now({"message": text, "count": 1})
         return
 
-    # Coalesce identical messages within a short window
     entry = _pending.get(key)
     if entry is None:
-        # Create pending entry and schedule a flush
-        _pending[key] = {"count": 1, "first_ts": time.time(), "message": message}
-
-        async def _flush(key_local: str, delay: float = _COALESCE_DELAY) -> None:
-            await asyncio.sleep(delay)
-            ent = _pending.pop(key_local, None)
-            if not ent:
-                return
-            try:
-                if ent["count"] <= 1:
-                    await async_log_sink(ent["message"])
-                else:
-                    await async_log_sink(f"{ent['message']}\n\n(Repeated {ent['count']} times)")
-            except Exception as exc:
-                # Avoid crashing logging; print locally instead
-                print(f"⚠️ Failed to send coalesced log to Telegram: {exc}")
-
+        _pending[key] = {
+            "count": 1,
+            "first_ts": time.time(),
+            "message": text,
+            "attempts": 0,
+        }
         try:
-            asyncio.create_task(_flush(key))
+            _spawn_flush(_deliver(key, key, _COALESCE_DELAY))
         except RuntimeError:
-            # If event loop not running, send immediately
-            try:
-                await async_log_sink(message)
-            except Exception as exc:
-                print(f"⚠️ Failed to send log to Telegram: {exc}")
+            # No running loop: send immediately rather than leaving the entry
+            # queued forever.
+            ent = _pending.pop(key, None)
+            if ent is not None:
+                _send_now(ent)
     else:
-        # Increment count; flushing task will pick up the updated count
+        # Increment count; the registered flush task will pick up the update.
         try:
             entry["count"] += 1
         except Exception:
-            _pending[key] = {"count": 1, "first_ts": time.time(), "message": message}
+            _pending[key] = {
+                "count": 1,
+                "first_ts": time.time(),
+                "message": text,
+                "attempts": 0,
+            }

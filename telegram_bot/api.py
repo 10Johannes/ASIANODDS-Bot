@@ -5,7 +5,7 @@ import json
 import socket
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 import re
 import requests
 from requests.adapters import HTTPAdapter
@@ -140,6 +140,210 @@ def _wrap_network_error(exc: requests.exceptions.RequestException) -> Exception:
     if isinstance(exc, requests.exceptions.Timeout):
         return Exception("AsianOdds API request timed out. Check your network and try again.")
     return exc
+
+
+# ---------------------------------------------------------------------------
+# Documented AsianOdds error taxonomy (plan §FIX-09).
+#
+# The raw ``Code`` is deliberately preserved on the exception so callers can log
+# or branch on it; the category is the semantic meaning. Positive codes are
+# informational and never raise. ``retryable`` is advisory only: -200 (bet may
+# still be in transit) is explicitly NOT retryable because a blind retry can
+# double-place; -5000 is an internal error that may be retried with backoff.
+# ---------------------------------------------------------------------------
+
+ERROR_AUTH = "AUTH"
+ERROR_RETRY = "RETRY"
+ERROR_WAIT = "WAIT"
+ERROR_UNKNOWN = "UNKNOWN"
+ERROR_REJECT = "REJECT"
+ERROR_MAINTENANCE = "MAINTENANCE"
+ERROR_EMPTY_HISTORY = "EMPTY_HISTORY"
+ERROR_INFO = "INFO"
+
+
+class AsianOddsErrorInfo(NamedTuple):
+    """Semantic classification of an AsianOdds API response code."""
+
+    category: str
+    retryable: bool
+    wait_seconds: Optional[float] = None
+
+
+_WAIT_SECONDS_RE = re.compile(
+    r"(?<!\d)(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s\b)", re.IGNORECASE
+)
+_WAIT_BARE_RE = re.compile(
+    r"(?:wait|retry|try\s+again|after)\D{0,24}?(\d+(?:\.\d+)?)", re.IGNORECASE
+)
+
+
+def parse_wait_seconds(message: Optional[str]) -> Optional[float]:
+    """Extract the wait interval carried by documented rate-limit messages."""
+    text = str(message or "").strip()
+    if not text:
+        return None
+    match = _WAIT_SECONDS_RE.search(text)
+    if match is None:
+        match = _WAIT_BARE_RE.search(text)
+    if match is None:
+        return None
+    try:
+        value = float(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+def classify_api_error(code: Any, message: Optional[str] = "") -> AsianOddsErrorInfo:
+    """Map an AWA response code to its documented semantic category."""
+    try:
+        code_int = int(code)
+    except (TypeError, ValueError):
+        return AsianOddsErrorInfo(ERROR_UNKNOWN, False)
+
+    if code_int >= 0:
+        # 200/300/400/... are informational or partial-success states, not errors.
+        return AsianOddsErrorInfo(ERROR_INFO, False)
+
+    if code_int == -1:
+        return AsianOddsErrorInfo(ERROR_AUTH, False)
+    if code_int == -100:
+        return AsianOddsErrorInfo(ERROR_RETRY, True)
+    if code_int == -200:
+        # Bet acceptance is not ready: the bet may already be in transit.
+        return AsianOddsErrorInfo(ERROR_UNKNOWN, False)
+    if code_int == -810:
+        return AsianOddsErrorInfo(ERROR_WAIT, True, parse_wait_seconds(message))
+    if code_int == -1000:
+        return AsianOddsErrorInfo(ERROR_EMPTY_HISTORY, False)
+    if -1216 <= code_int <= -1200:
+        # GetPlacementInfo failures: upstream price data is not ready yet.
+        return AsianOddsErrorInfo(ERROR_RETRY, True)
+    if -1305 <= code_int <= -1300:
+        return AsianOddsErrorInfo(ERROR_REJECT, False)
+    if code_int == -1601:
+        return AsianOddsErrorInfo(ERROR_MAINTENANCE, True)
+    if code_int == -5000:
+        return AsianOddsErrorInfo(ERROR_UNKNOWN, True)
+    return AsianOddsErrorInfo(ERROR_UNKNOWN, False)
+
+
+class AsianOddsApiError(Exception):
+    """Base class for semantic API errors raised from a parsed JSON body."""
+
+    def __init__(
+        self,
+        code: int,
+        message: str,
+        endpoint: str = "",
+        info: Optional[AsianOddsErrorInfo] = None,
+    ) -> None:
+        self.code = code
+        self.message = message
+        self.endpoint = endpoint
+        self.info = info if info is not None else classify_api_error(code, message)
+        super().__init__(message)
+
+
+class AsianOddsAuthError(AsianOddsApiError):
+    pass
+
+
+class AsianOddsRetryError(AsianOddsApiError):
+    pass
+
+
+class AsianOddsWaitError(AsianOddsApiError):
+    pass
+
+
+class AsianOddsUnknownError(AsianOddsApiError):
+    pass
+
+
+class AsianOddsRejectedError(AsianOddsApiError):
+    pass
+
+
+class AsianOddsEmptyHistoryError(AsianOddsApiError):
+    pass
+
+
+def _api_error_message(data: Any) -> str:
+    """Collect the human-readable part of an error response for logs/tests."""
+    parts: List[str] = []
+    if isinstance(data, dict):
+        for key in ("Message", "TextMessage", "Error", "Reason", "detail", "message"):
+            value = data.get(key)
+            if value:
+                parts.append(str(value))
+        result = data.get("Result")
+        if isinstance(result, dict):
+            for key in ("TextMessage", "Message", "Error", "Reason", "detail", "message"):
+                value = result.get(key)
+                if value:
+                    parts.append(str(value))
+        elif result is not None:
+            parts.append(str(result))
+    elif data is not None:
+        parts.append(str(data))
+
+    combined = " ".join(p for p in parts if p).strip()
+    if combined:
+        return combined
+    try:
+        return json.dumps(data, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(data)
+
+
+def _raise_api_error(code: int, message: str, endpoint: str) -> None:
+    info = classify_api_error(code, message)
+    detail = f"AsianOdds API error (Code {code}, {info.category}): {message}"
+    if info.category == ERROR_WAIT and info.wait_seconds is not None:
+        detail += f" [wait {info.wait_seconds:g}s]"
+
+    error_type: type[AsianOddsApiError] = AsianOddsApiError
+    if info.category == ERROR_AUTH:
+        error_type = AsianOddsAuthError
+    elif info.category == ERROR_RETRY:
+        error_type = AsianOddsRetryError
+    elif info.category == ERROR_WAIT:
+        error_type = AsianOddsWaitError
+    elif info.category == ERROR_UNKNOWN:
+        error_type = AsianOddsUnknownError
+    elif info.category == ERROR_REJECT:
+        error_type = AsianOddsRejectedError
+    elif info.category == ERROR_EMPTY_HISTORY:
+        error_type = AsianOddsEmptyHistoryError
+    # MAINTENANCE is raised by maintenance.AsianOddsMaintenanceError via
+    # _raise_if_maintenance_response() before this point.
+    raise error_type(code, detail, endpoint, info)
+
+
+def extract_bet_placement_reference(data: Any) -> str:
+    """Canonical PlaceBet reference: flat field first, nested list for legacy.
+
+    The documented success shape is ``Result.BetPlacementReference``. Older
+    responses (and existing tests) use ``Result.PlacementData[]``; accept both
+    without rewriting the response body the caller receives.
+    """
+    result = data.get("Result") if isinstance(data, dict) else None
+    if not isinstance(result, dict):
+        return ""
+    flat = str(result.get("BetPlacementReference") or "").strip()
+    if flat:
+        return flat
+    placements = result.get("PlacementData")
+    records = placements if isinstance(placements, list) else [placements]
+    for record in records:
+        if isinstance(record, dict):
+            ref = str(record.get("BetPlacementReference") or "").strip()
+            if ref:
+                return ref
+    return ""
+
 
 _MD5_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
@@ -376,31 +580,16 @@ class AsianOddsClient:
                 f"\nResponse: {str(data)[:500]}"
             )
 
-        # Check for API-level errors
+        # Check for API-level errors. Positive codes are informational; only
+        # negative codes raise, now with the documented semantic taxonomy.
         code = data.get("Code", 0)
-        if code < 0:
-            result = data.get("Result")
-            text_msg = None
-            if isinstance(result, dict):
-                text_msg = (
-                    result.get("TextMessage")
-                    or result.get("Message")
-                    or result.get("Error")
-                    or result.get("Reason")
-                    or result.get("detail")
-                    or result.get("message")
-                )
-            elif result is not None:
-                text_msg = str(result)
-            if not text_msg:
-                text_msg = data.get("Message") or data.get("TextMessage") or data.get("error") or data.get("detail")
-            if not text_msg:
-                try:
-                    text_msg = json.dumps(data, ensure_ascii=False)
-                except Exception:
-                    text_msg = str(data)
-            raise Exception(f"AsianOdds API error (Code {code}): {text_msg}")
-        
+        try:
+            code_int = int(code)
+        except (TypeError, ValueError):
+            code_int = 0
+        if code_int < 0:
+            _raise_api_error(code_int, _api_error_message(data), endpoint)
+
         return data
     
     def login(self) -> Dict[str, Any]:
@@ -833,12 +1022,50 @@ class AsianOddsClient:
 
         resp.raise_for_status()
 
-        data = self._parse_response(resp, "GetFeeds")
+        data = self._parse_feeds_response(resp, market_type_id, url, params)
         with self._feeds_lock:
             self._feeds_cache[cache_key] = (time.time(), data)
         self._update_activity()
         return data
-    
+
+    def _parse_feeds_response(
+        self,
+        resp: requests.Response,
+        market_type_id: int,
+        url: str,
+        params: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Parse GetFeeds, honouring the documented ``-810`` wait interval."""
+        for attempt in range(2):
+            try:
+                return self._parse_response(resp, "GetFeeds")
+            except AsianOddsWaitError as exc:
+                wait_seconds = exc.info.wait_seconds
+                if attempt or wait_seconds is None:
+                    raise
+                # The server told us exactly how long to stay away. Respect it
+                # before the single retry instead of hammering the feed endpoint.
+                with self._feeds_lock:
+                    self._last_feeds_call[market_type_id] = time.time()
+                time.sleep(wait_seconds)
+                next_resp = self._get(
+                    url,
+                    params=params,
+                    headers=self._get_headers(),
+                    timeout=60,
+                )
+                if next_resp.status_code in (401, 403):
+                    self.relogin()
+                    next_resp = self._get(
+                        url,
+                        params=params,
+                        headers=self._get_headers(),
+                        timeout=60,
+                    )
+                next_resp.raise_for_status()
+                resp = next_resp
+        raise AssertionError("unreachable")  # pragma: no cover
+
     def get_placement_info(
         self,
         *,
@@ -850,7 +1077,7 @@ class AsianOddsClient:
         odds_format: Optional[str] = None,
         odds_name: str,  # HomeOdds, AwayOdds, OverOdds, UnderOdds, DrawOdds
         sports_type: int,
-        timeout: int = 15,
+        timeout: int = 60,
     ) -> Dict[str, Any]:
         """
         Get placement info (min/max stake, current odds) before placing a bet.
@@ -876,6 +1103,12 @@ class AsianOddsClient:
             "SportsType": int(sports_type),
             "Timeout": timeout,
         }
+        # Body Timeout is the documented server-side wait. Keep the client read
+        # deadline strictly longer than it, with a floor for slow upstreams.
+        try:
+            read_timeout = max(70.0, float(timeout) + 45.0)
+        except (TypeError, ValueError):
+            read_timeout = 70.0
 
         auth_retried = False
         endpoint = endpoint_of(url)
@@ -886,7 +1119,7 @@ class AsianOddsClient:
                     url,
                     json=body,
                     headers=self._get_headers(),
-                    timeout=(15, max(70, timeout + 45)),
+                    timeout=(15, read_timeout),
                 )
             except requests.exceptions.RequestException as exc:
                 # Instrumented separately from _request: this path bypasses the
@@ -948,7 +1181,13 @@ class AsianOddsClient:
         Note: It's recommended to call get_placement_info() before placing a bet.
         """
         self.ensure_authenticated()
-        
+
+        place_bet_id_value = ""
+        if place_bet_id is not None:
+            place_bet_id_value = str(place_bet_id).strip()
+            if len(place_bet_id_value) > 40:
+                raise ValueError("PlaceBetId must be at most 40 characters")
+
         url = f"{self._service_url}/PlaceBet"
         body: Dict[str, Any] = {
             "GameId": int(game_id),
@@ -961,8 +1200,8 @@ class AsianOddsClient:
             "BookieOdds": bookie_odds,
             "Amount": amount,
         }
-        if place_bet_id:
-            body["PlaceBetId"] = place_bet_id
+        if place_bet_id_value:
+            body["PlaceBetId"] = place_bet_id_value
         
         resp = self._post(
             url,
@@ -1149,7 +1388,7 @@ class AsianOddsClient:
         self.ensure_authenticated()
         
         url = f"{self._service_url}/GetBetByReference"
-        params = {"reference": reference}
+        params = {"betReference": reference}
         
         resp = self._get(
             url,
@@ -1187,7 +1426,7 @@ class AsianOddsClient:
         self.ensure_authenticated()
 
         url = f"{self._service_url}/GetBetByReference"
-        params = {"reference": reference}
+        params = {"betReference": reference}
 
         resp = self._get(
             url,
@@ -1333,10 +1572,9 @@ class AsianOddsClient:
         self.ensure_authenticated()
 
         url = f"{self._service_url}/GetHistoryStatement"
-        # Normalize bookies default to 'all' (case-insensitive handling for legacy "ALL")
-        bookies_val = (bookies or self.default_bookies or "all").strip()
-        if bookies_val.upper() == "ALL":
-            bookies_val = "all"
+        # The documented all-bookies keyword is uppercase ALL; preserve the
+        # caller's spelling instead of lowercasing it.
+        bookies_val = (bookies or self.default_bookies or "ALL").strip()
         params: Dict[str, Any] = {
             "from": from_date,
             "to": to_date,
@@ -1362,18 +1600,19 @@ class AsianOddsClient:
     def get_bet_history_summary(
         self,
         *,
-        from_date: Optional[str] = None,
-        to_date: Optional[str] = None,
+        date: str,
+        bookies: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Get bet history summary."""
+        """Get bet history summary for one ``mm/dd/yyyy`` date.
+
+        ``bookies`` is optional; when supplied it is sent verbatim.
+        """
         self.ensure_authenticated()
 
         url = f"{self._service_url}/GetBetHistorySummary"
-        params: Dict[str, Any] = {}
-        if from_date:
-            params["fromDate"] = from_date
-        if to_date:
-            params["toDate"] = to_date
+        params: Dict[str, Any] = {"date": date}
+        if bookies:
+            params["bookies"] = bookies
 
         resp = self._get(
             url,

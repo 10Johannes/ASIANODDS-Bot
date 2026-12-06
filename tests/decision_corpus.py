@@ -37,6 +37,7 @@ Run: python -m pytest tests/test_refactor_invariance.py -q
      python tests/record_decisions_baseline.py --check
 """
 from __future__ import annotations
+import copy
 
 import asyncio
 import json
@@ -97,7 +98,7 @@ def _config() -> dict:
     sport-id overrides, so the parser resolves ``sportId`` from its built-in
     table and the corpus does not depend on a deployed ``config.json``.
     """
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["tipster_settings"] = {}
     cfg["api_sport_ids"] = {}
     return cfg

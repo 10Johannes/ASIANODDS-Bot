@@ -66,7 +66,11 @@ async def handle_tipsterlist(event: Any, cfg: Dict[str, Any]) -> None:
         response += f"  Min Stake: €{settings.get('min_stake', 'N/A')}\n"
         response += f"  Max Stake: €{settings.get('max_stake', 'N/A')}\n"
         response += f"  Min Unit: {settings.get('min_unit', 'N/A')}\n"
-        response += f"  Max Unit: {settings.get('max_unit', 'N/A')}\n\n"
+        response += f"  Max Unit: {settings.get('max_unit', 'N/A')}\n"
+        response += (
+            "  Raise to Bookie Min: "
+            f"{settings.get('raise_to_bookie_minimum', False)}\n\n"
+        )
 
     await event.reply(response, parse_mode="markdown")
     return

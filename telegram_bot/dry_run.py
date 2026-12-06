@@ -90,11 +90,36 @@ _SYNTHETIC_KEY = "_dry_run"
 _SYNTHETIC_PREFIX = "DRYRUN-"
 
 
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    """String-aware boolean parser, equivalent to ``config._coerce_bool``.
+
+    Kept local (rather than imported) so the decision-record machinery does not
+    depend on config loading. The vocabulary is deliberately identical: bare
+    ``bool("false")`` is True, which would silently turn a typo into live money.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in {"1", "true", "yes", "on"}:
+            return True
+        if v in {"0", "false", "no", "off"}:
+            return False
+    return default
+
+
 def dry_run_enabled(cfg: Optional[Dict[str, Any]]) -> bool:
-    """Whether ``PlaceBet`` must be replaced by a synthetic result."""
+    """Whether ``PlaceBet`` must be replaced by a synthetic result.
+
+    The corrupt-config fallback stays in ``config._normalize_config`` (which
+    sets ``placement_dry_run`` to True before this function ever sees it); this
+    function only decides what the already-loaded value means.
+    """
     if not isinstance(cfg, dict):
         return False
-    return bool(cfg.get("placement_dry_run", False))
+    return _coerce_bool(cfg.get("placement_dry_run", False))
 
 
 def should_suppress_state(cfg: Optional[Dict[str, Any]]) -> bool:

@@ -6,9 +6,14 @@ import uuid
 import unicodedata
 import difflib
 import logging
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 from .config import DEFAULT_CONFIG, SPORT_ID_FALLBACKS
+from .match_dates import (
+    infer_match_date,
+    reference_date_for_match_date,
+    resolve_match_date_timezone,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -281,7 +286,11 @@ def _validated_stake_limits(
         return None
     return base_stake, min_stake, max_stake, min_unit, max_unit
 
-def _extract_match_date(message_text: str) -> Optional[str]:
+def _extract_match_date(
+    message_text: str,
+    config: Optional[Dict[str, Any]] = None,
+    message_date: Optional[datetime] = None,
+) -> Optional[str]:
     """Return an ISO date (YYYY-MM-DD) for the match date mentioned in the tip, if any."""
     month_names = {
         "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -333,9 +342,9 @@ def _extract_match_date(message_text: str) -> Optional[str]:
             if 1 <= d <= 31:
                 return f"{y:04d}-{mo:02d}-{d:02d}"
     # "Fri, Aug 14" style (Bet2Invest/OfficialPlay tips: weekday + month + day
-    # with no year, e.g. "🕒 Fri, Aug 14, 05:00 PM"). Default the year to the
-    # current year; if the result falls more than 60 days in the past, assume
-    # the tip refers to the next year (tips sent around New Year).
+    # with no year, e.g. "🕒 Fri, Aug 14, 05:00 PM"). Pick the candidate year
+    # closest to the message date (or now when the caller has no message date),
+    # so both New Year directions and stale tips stay correct.
     m = re.search(
         r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s*,\s*(?P<mon>[A-Za-z]{3,9})[a-z]*\.?\s+(?P<d>\d{1,2})(?:st|nd|rd|th)?\b",
         message_text,
@@ -349,16 +358,87 @@ def _extract_match_date(message_text: str) -> Optional[str]:
             except (ValueError, TypeError):
                 return None
             if 1 <= d <= 31:
-                today = date.today()
-                year = today.year
+                reference = reference_date_for_match_date(message_date, config)
                 try:
-                    candidate = date(year, mo, d)
+                    candidate = infer_match_date(mo, d, reference)
                 except ValueError:
                     return None
-                if candidate < today - timedelta(days=60):
-                    year += 1
-                return f"{year:04d}-{mo:02d}-{d:02d}"
+                return candidate.isoformat()
     return None
+
+
+_TIME_12H_RE = re.compile(
+    r"\b(?P<h>\d{1,2}):(?P<m>\d{2})\s*(?P<ap>AM|PM)\b", re.IGNORECASE
+)
+_TIME_24H_RE = re.compile(r"\b(?P<h>\d{1,2}):(?P<m>\d{2})\b")
+_DATE_LINE_RE = re.compile(
+    r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|"
+    r"Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b"
+    r"|\d{1,4}[./-]\d{1,2}[./-]\d{1,4}",
+    re.IGNORECASE,
+)
+
+
+def _extract_kickoff_ts(
+    message_text: str,
+    match_date: Optional[str],
+    config: Optional[Dict[str, Any]] = None,
+) -> Optional[float]:
+    """Best-effort Unix timestamp for the kickoff time shown in the tip.
+
+    The source displays kickoff times in ``match_date_timezone`` (UTC for
+    Bet2Invest). A missing time is not an error; callers fall back to
+    attempts-only retake limits.
+    """
+    if not match_date:
+        return None
+    hour = minute = None
+    m = _TIME_12H_RE.search(message_text)
+    if m:
+        try:
+            hour = int(m.group("h"))
+            minute = int(m.group("m"))
+        except (TypeError, ValueError):
+            return None
+        if not (1 <= hour <= 12 and 0 <= minute <= 59):
+            return None
+        if m.group("ap").upper() == "PM" and hour != 12:
+            hour += 12
+        elif m.group("ap").upper() == "AM" and hour == 12:
+            hour = 0
+    else:
+        # Prefer a line that also carries a date/month or the clock glyph so a
+        # score like "2:1" or an odds value cannot become a kickoff time.
+        for line in message_text.splitlines():
+            if _DATE_LINE_RE.search(line) or "\U0001F552" in line:
+                m = _TIME_24H_RE.search(line)
+                if m:
+                    try:
+                        hour = int(m.group("h"))
+                        minute = int(m.group("m"))
+                    except (TypeError, ValueError):
+                        return None
+                    break
+        if hour is None:
+            return None
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+    try:
+        d = datetime.strptime(str(match_date), "%Y-%m-%d").date()
+        tz = resolve_match_date_timezone(config)
+        return datetime(d.year, d.month, d.day, hour, minute, tzinfo=tz).timestamp()
+    except Exception:
+        return None
+
+
+def extract_kickoff_ts(
+    message_text: str,
+    config: Optional[Dict[str, Any]] = None,
+    message_date: Optional[datetime] = None,
+) -> Optional[float]:
+    """Public helper: match date + kickoff time from a tip message."""
+    match_date = _extract_match_date(message_text, config, message_date)
+    return _extract_kickoff_ts(message_text, match_date, config)
 
 
 def parse_bet_message(
@@ -366,6 +446,7 @@ def parse_bet_message(
     config: Dict[str, Any],
     *,
     skip_detail: Optional[Dict[str, Any]] = None,
+    message_date: Optional[datetime] = None,
 ) -> Optional[Dict[str, Any]]:
     """Parse a tip. Return a bet dict, or ``None`` when no bet should be placed.
 
@@ -981,6 +1062,13 @@ def parse_bet_message(
        (sport == "Basketball" and not config.get("allow_basketball", True)) or \
        (sport == "Rugby Union" and not allow_rugby_union_cfg) or \
        sport == "Other":
+        _record_skip(
+            skip_detail,
+            skip_reason="SPORT_NOT_ALLOWED",
+            reason=f"sport {sport!r} is disabled or unsupported",
+            site="parse_bet_message:sport",
+            sport=sport,
+        )
         logger.warning("Ignored bet - sport not allowed: %s", sport)
         return None
 
@@ -1316,6 +1404,12 @@ def parse_bet_message(
         stake_units_raw = fr_pari_ml["stake_units_raw"]
         side = None
     else:
+        _record_skip(
+            skip_detail,
+            skip_reason="MARKET_NOT_RECOGNISED",
+            reason="message did not match a supported market format",
+            site="parse_bet_message:market",
+        )
         return None
 
     # ---- Determine Tennis unit preference (Games vs Sets) ----
@@ -1441,6 +1535,16 @@ def parse_bet_message(
     effective_min_odds = max(min_odds_message, global_min_odds)
 
     if effective_min_odds > 0 and odds < effective_min_odds:
+        _record_skip(
+            skip_detail,
+            skip_reason="ODDS_BELOW_FLOOR",
+            reason="tip odds are below the effective minimum",
+            site="parse_bet_message:min_odds",
+            odds=odds,
+            effective_min_odds=effective_min_odds,
+            message_min_odds=min_odds_message,
+            global_min_odds=global_min_odds,
+        )
         logger.warning(
             "Odds too low (tip %s < required min %s; message_min=%s, "
             "global_min=%s), ignored",
@@ -1527,6 +1631,13 @@ def parse_bet_message(
     sport_id = _api_sport_id(sport, api_ids_norm)
 
     if sport == "Rugby Union" and not sport_id:
+        _record_skip(
+            skip_detail,
+            skip_reason="SPORT_ID_UNAVAILABLE",
+            reason="Rugby Union sportId is not available in the API sports list",
+            site="parse_bet_message:sport_id",
+            sport=sport,
+        )
         logger.warning("Ignored bet - Rugby Union sportId not available in API sports list")
         return None
 
@@ -1534,6 +1645,9 @@ def parse_bet_message(
         sport_id = int(sport_id) if sport_id else 0
     except (TypeError, ValueError):
         sport_id = 0
+
+    match_date = _extract_match_date(message_text, config, message_date)
+    kickoff_ts = _extract_kickoff_ts(message_text, match_date, config)
 
     bet_info = {
         "uuid": str(uuid.uuid4()),
@@ -1557,9 +1671,11 @@ def parse_bet_message(
         # Tipster text-only minimum (Tennis resolver uses this to choose strict min-only vs tolerance path)
         "min_odds": min_odds_message if min_odds_message > 0 else None,
         "odds_tolerance": effective_odds_tolerance,
-        # Match date (YYYY-MM-DD) from the tip, if present — used to stop pointless
-        # retries once the fixture is clearly in the past.
-        "match_date": _extract_match_date(message_text),
+        # Match date (YYYY-MM-DD) and kickoff timestamp from the tip, if present.
+        # They let the retake loop stop before kickoff instead of only at the
+        # date boundary.
+        "match_date": match_date,
+        "kickoff_ts": kickoff_ts,
     }
 
     logger.debug("Parsed bet: %s", json.dumps(bet_info, indent=4))

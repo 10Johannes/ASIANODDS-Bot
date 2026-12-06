@@ -98,6 +98,7 @@ def test_tipsterlist_lists_tipsters():
                 "max_stake": 50.0,
                 "min_unit": 1,
                 "max_unit": 4,
+                "raise_to_bookie_minimum": True,
             }
         }
     }
@@ -110,3 +111,4 @@ def test_tipsterlist_lists_tipsters():
     assert "Base Stake: €20.0" in text
     assert "Min Unit: 1" in text
     assert "Max Unit: 4" in text
+    assert "Raise to Bookie Min: True" in text

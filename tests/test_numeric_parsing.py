@@ -14,6 +14,7 @@ allowed only where a handicap needs them.
 Run: python -m pytest tests/test_numeric_parsing.py -q
 """
 from __future__ import annotations
+import copy
 
 import os
 import sys
@@ -27,7 +28,7 @@ from telegram_bot.parser import parse_bet_message, _safe_float
 
 
 def _cfg() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["tipster_settings"] = {}
     cfg["api_sport_ids"] = {}
     return cfg

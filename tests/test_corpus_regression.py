@@ -35,6 +35,7 @@ still hold. So there is an explicit test that each finding named in the corpus i
 actually exercised -- the same reasoning as the standalone socket-guard CI job.
 """
 from __future__ import annotations
+import copy
 
 import csv
 import io
@@ -171,7 +172,7 @@ FINDINGS_TAGGED = sorted(
 
 
 def _config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     # Mirrors tests/test_parser.py so the corpus cannot depend on the operator's
     # live config.json. Notably placement_dry_run is irrelevant here: this harness
     # calls the parser and the guard directly, never the placement path.

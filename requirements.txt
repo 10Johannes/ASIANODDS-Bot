@@ -14,3 +14,4 @@ requests>=2.34,<3
 python-dotenv>=1.2,<2
 telethon>=1.45,<2
 openpyxl>=3.1,<4
+tzdata>=2025.2,<2027

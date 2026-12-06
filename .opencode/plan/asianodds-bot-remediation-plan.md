@@ -1,5 +1,11 @@
 # ASIANODDS-Bot Remediation Plan (reconstructed)
 
+> **HISTORICAL — DO NOT USE AS A CURRENT BASELINE.** This file records an
+> earlier refactor effort at commit `3457563` (1008 tests). It has been
+> superseded by `asianodds-bot-api-contract-and-gaps-plan.md` in the same
+> directory, which is the consolidated, executed audit plan. The counts and
+> "Current state" notes below are frozen at that older commit, not at HEAD.
+
 ## Principles
 - One change per commit/order; failing test written first where required; each independently revertible.
 - Never modify/commit `config.json` (operator runtime state).
@@ -41,3 +47,35 @@ Move placement logic to `telegram_bot/placement/` with tests. Extend `tests/deci
 - Last commit: 3457563 (Order 27d)
 - Tests: 1008 collected, all passing
 - Baselines: green
+
+## Operational hardening (post-remediation)
+
+### Implemented
+- Telegram reactions on the original tip message: taken, retakeable, permanently skipped, dry-run.
+- `match_date_timezone` (default UTC) shared by parser year inference, catch-up filter, and resolver past-date guard.
+- Message-date year inference and closest-year rollover.
+- Retake policy: automatic + manual, 30-minute interval, 3 attempts, 5-minute kickoff cutoff, upcoming-only, catch-up opt-in.
+- `/retake` lists/reprocesses retakeable tips; manual retakes consume the same budget.
+- Per-tipster `raise_to_bookie_minimum`; runtime enabled for tiger only.
+- Bookie min/max envelope computed from within-tolerance bookies; retry ladder re-checks limits.
+- Unknown/ambiguous placement outcomes mark permanently skipped and are never auto-retaken.
+- Catch-up and live handlers share the same chat state key (with legacy cursor migration).
+- Accepted-price check alerts when the accepted price is below tolerance.
+- `/tipsterraise` toggles the per-tipster raise policy; `/tipsterlist` shows it.
+- Config docs, example config, and tests updated; schema is 63 top-level keys.
+
+### Open / pending decisions
+- Real test bet: wait for the next tiger tip, then prepare the exact bet and require final operator confirmation.
+- `force_outgoing` is currently true; turn it off unless operator-pasted tips are required.
+- Supervisor for the 13:00 auto-restart is not configured yet.
+- API-selected bookie odds can still be worse than the best checked price; only a post-acceptance alert exists.
+- All-bookie envelope assumes one currency across placement entries.
+- Reaction delivery failure can suppress auto-retake because the sweeper requires the retake reaction.
+- One-off test placement script is not written yet; the next-tip monitor only captures.
+- Pending double-bet risk: narrow crash window between PlaceBet and placement-reference storage, and GetRunningBets lag.
+
+### Gates
+- Full suite: pass
+- Corpus baseline: exact
+- Decision baseline: 74/74
+- `git diff --check`: clean except existing CRLF warnings

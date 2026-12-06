@@ -22,7 +22,9 @@ _MAINTENANCE_PATTERNS = (
     r"\bserver\s+maintenance\b",
 )
 
-_MAINTENANCE_CODE_HINTS = frozenset({-503, -999, -1000})
+# -1000 is "bet history is empty", not maintenance; -1601 is the documented
+# maintenance code from Login. -503/-999 remain as legacy operational hints.
+_MAINTENANCE_CODE_HINTS = frozenset({-503, -999, -1601})
 
 
 def text_indicates_maintenance(text: Optional[str]) -> bool:

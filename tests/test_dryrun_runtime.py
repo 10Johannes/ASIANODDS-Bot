@@ -15,6 +15,7 @@ the bet would be lost with nothing in any log to explain why.
 Run: python -m pytest tests/test_dryrun_runtime.py -q
 """
 from __future__ import annotations
+import copy
 
 import asyncio
 from typing import Any, Dict, List
@@ -48,7 +49,7 @@ def captured_cfg(monkeypatch):
     caller's copy, which is deliberate: it means a mid-run toggle is honoured.
     The tests therefore have to intercept the read, not just pass a dict in.
     """
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["bet_queue_enabled"] = False  # take the immediate path
     monkeypatch.setattr(tb, "load_config", lambda: dict(cfg))
     return cfg

@@ -18,6 +18,7 @@
   "allow_live": true,
   "allow_live_qualifying": true,
   "allow_league_mismatch_fallback": true,
+  "match_date_timezone": "UTC",
   "bettype_by_sport": {},
   "retry_attempts": 3,
   "retry_interval_minutes": 2.0,
@@ -27,6 +28,10 @@
   "place_result_retry_interval_minutes": 1.0,
   "quick_place_retry_attempts": 2,
   "quick_place_retry_delay_seconds": 5.0,
+  "retry_by_class": {
+    "live": {},
+    "prematch": {}
+  },
   "place_confirm_max_wait_seconds": 90.0,
   "place_confirm_poll_seconds": 5.0,
   "place_retry_on_rejection": true,
@@ -34,6 +39,7 @@
   "bet_queue_delay_seconds": 3.0,
   "bet_queue_max_size": 30,
   "bet_queue_max_parallel": 1,
+  "bet_queue_shutdown_grace_seconds": 30.0,
   "pending_recovery_on_startup": true,
   "pending_recovery_threshold_seconds": 60,
   "maintenance_check_interval_seconds": 30.0,
@@ -48,6 +54,9 @@
     2
   ],
   "feed_mirror_interval": 240.0,
+  "auto_restart_enabled": false,
+  "auto_restart_at": "03:00",
+  "auto_restart_timezone": null,
   "force_outgoing": false,
   "force_incoming": false,
   "placement_dry_run": false,
@@ -55,13 +64,21 @@
   "min_remaining_balance": 0.0,
   "log_to_file": false,
   "log_file": "",
+  "telegram_reactions_enabled": true,
+  "telegram_reactions_catch_up": true,
+  "retake_enabled": true,
+  "retake_max_attempts": 3,
+  "retake_interval_minutes": 30.0,
+  "retake_deadline_minutes_before_kickoff": 5.0,
+  "retake_catch_up": false,
   "tipster_settings": {
     "default": {
       "base_stake": 5,
       "min_stake": 5,
       "max_stake": 20,
       "min_unit": 1,
-      "max_unit": 2
+      "max_unit": 2,
+      "raise_to_bookie_minimum": false
     }
   }
 }

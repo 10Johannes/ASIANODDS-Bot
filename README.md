@@ -37,6 +37,10 @@ cd "PS3838-Bot"
 pip install -r requirements.txt
 ```
 
+For reproducible development/test installs use the fully pinned lockfile instead:
+`pip install -r requirements.lock`. CI and the Docker image use the lockfile;
+`requirements.txt` carries the deployable version ranges.
+
 ### 3. Environment Configuration
 
 Create a `.env` file in the project root with the following variables:
@@ -105,6 +109,10 @@ A short illustrative subset:
 python main.py
 ```
 
+Running directly does not restart the process after `/restart` or a scheduled
+restart; run under Docker Compose, systemd, or another supervisor that relaunches
+on exit code `2`.
+
 On first run, you'll be prompted to authenticate with Telegram. Enter the code sent to your Telegram account.
 
 ### Docker Deployment
@@ -171,14 +179,36 @@ The bot responds to commands sent in the configured Telegram channel:
 
 ### Retry Configuration
 
-- `/retry <attempts> <minutes>` - Configure event resolution retry
-- `/betretry <attempts> <minutes>` - Configure bet placement retry
+Retry timing can be configured globally (the `default` bucket) or separately for
+`live` and `prematch` bets:
+
+- `/retry <attempts> <minutes>` - legacy global event/line resolve retry
+- `/betretry <attempts> <minutes>` - legacy global placement retry
+- `/retry [live|prematch|default] <attempts> <minutes> [quick_attempts] [quick_delay_seconds]`
+- `/betretry [live|prematch|default] <attempts> <minutes> [quick_attempts] [quick_delay_seconds]`
+- `/retryrules [live|prematch|default]` - show effective rules and their source
+- `/retake [message_id|all]` - list or reprocess tips marked with the 👀 retake reaction
+
+Legacy forms write the global keys. The `default` class also writes the global
+keys; `live` and `prematch` write partial overrides into `retry_by_class`.
+Omitted quick values are left untouched. Quick retries and minute-based retries
+are independent: `attempts=0` does not disable quick retries unless
+`quick_attempts=0` too. Config edits apply to new retry tasks; an already-running
+background retry keeps the values it read at startup.
+
+Classification uses the resolver's authoritative `is_live` when available.
+Before resolution, the bot falls back to per-sport `/bettype` intent and then
+global bet-type toggles. Qualifying tips may therefore use prematch rules until
+`is_live` is known.
 
 ### Tipster Management
 
 - `/tipsterstake <tipster> <base|min|max|minunit|maxunit> <value>` - Set tipster-specific settings
+- `/tipsterraise <tipster> <on|off>` - Toggle raising a short stake to the selected bookie's minimum
 - `/tipsterlist` - List all configured tipsters with their settings
 - `/tipsterremove <tipster>` - Remove tipster-specific settings
+
+Per-tipster config also supports `raise_to_bookie_minimum` (default `false`). When `true`, a stake below the selected bookie’s minimum is raised to that minimum if the odds pass tolerance; when `false`, the bet is skipped instead. The runtime config enables it only for `tiger`.
 
 ### Channel Stake Overrides
 
@@ -197,7 +227,7 @@ The bot responds to commands sent in the configured Telegram channel:
 
 ### Authentication Flow
 
-1. **Login**: Authenticate with username and MD5-hashed password (once per bot run)
+1. **Login**: Supply your **plain** API password in `.env`; the client computes the MD5 digest required by the Login endpoint (once per bot run). A pre-hashed 32-character value is accepted for compatibility but is not recommended.
 2. **Register**: Authorize the token within 60 seconds of login (required)
 3. **Use AOToken**: All subsequent requests use the AOToken header
 
@@ -215,9 +245,10 @@ The bot responds to commands sent in the configured Telegram channel:
 
 ### Odds Formats
 
-- `00` - Decimal/European (default)
-- `MY` - Malaysian
-- `HK` - Hong Kong
+- `00` - Decimal/European (default and **only supported value**)
+
+Odds tolerance and price comparisons are decimal-only. `MY` and `HK` are
+rejected at startup rather than silently compared at the wrong price.
 
 ### Session Management
 
@@ -230,13 +261,13 @@ The bot responds to commands sent in the configured Telegram channel:
 ## Project Structure
 
 ```
-PS3838-Bot/
+ASIANODDS-Bot/
 ├── main.py                    # Entry point
-├── requirements.txt           # Python dependencies
+├── requirements.txt           # Deployable dependency ranges
+├── requirements.lock          # Fully pinned dependencies (CI / Docker / dev)
 ├── config.json               # Local runtime state (gitignored; create from config.example.json)
 ├── config.example.json       # Versioned reference configuration (all defaults)
-├── .env                      # Environment variables (create this)
-├── .env.example              # Example environment file
+├── .env                      # Environment variables (create this; see the sample above)
 ├── Dockerfile               # Docker configuration
 ├── docker-compose.yml        # Docker Compose configuration
 ├── telegram_bot/
@@ -250,8 +281,8 @@ PS3838-Bot/
 │   ├── config.py            # Configuration management
 │   ├── env.py               # Environment variable loading
 │   ├── logger.py            # Logging utilities
-│   └── state.py             # State management
-└── debug_bets.py            # Debug utility for checking bets
+│   ├── state.py             # State management
+│   └── commands/            # Chat command handlers
 ```
 
 ## Configuration Details
@@ -262,13 +293,24 @@ These keys live in the local, gitignored `config.json`. The same keys with their
 default values are in the versioned `config.example.json`.
 
 - `base_stake`: Default stake amount
-- `min_stake`: Minimum allowed stake
-- `max_stake`: Maximum allowed stake
+- `min_stake`: Minimum allowed stake (bot policy; distinct from the bookmaker’s per-line minimum)
+- `max_stake`: Maximum allowed stake (bot policy; the bookmaker’s per-line maximum is also enforced). Before placement, if the stake is below the selected bookie’s `MinimumAmount`, the bot raises it to that minimum only for tipsters with `raise_to_bookie_minimum: true`; other tipsters skip with a clear reason. The min/max envelope is computed from bookies whose odds pass tolerance, so a bad-odds bookie in the payload cannot force a raise or skip. A stake above the bookie’s `MaximumAmount` is always skipped.
 - `min_unit`: Minimum unit multiplier
 - `max_unit`: Maximum unit multiplier
 - `min_remaining_balance`: Minimum account credit that must remain **after** a bet is placed (a reserve floor, default `0.0` = disabled). Distinct from `min_stake`, which is the minimum size of a single bet.
 - `pending_recovery_on_startup`: Re-enqueue on startup any placement that was in flight (`pending/`) when the previous process stopped (default `true`). The duplicate guard makes this safe even if the bet was in fact already placed. Set to `false` to only alert and leave the record in `pending/` for manual review.
 - `pending_recovery_threshold_seconds`: Startup recovery ignores pending records fresher than this (default `60`), so a record never races the current run.
+- `bet_queue_shutdown_grace_seconds`: Seconds an in-flight placement may finish while the queue drains on shutdown or auto-restart (default `30.0`, floored at `3`). Prevents abandoning a placement whose bookie reference has not returned yet.
+- `fail_closed_on_unknown_guard`: When a duplicate/state guard cannot determine an answer, hold the bet back instead of treating it as clear (default `true`).
+- `log_to_file`: Also write a size-rotating log instead of terminal-only output (default `false`).
+- `log_file`: Path for that log (default `""` = package default, `bot2bet.log`).
+- `telegram_reactions_enabled`: Mark the original tip message with a Telegram reaction: 👍 taken, 👀 retakeable, 👎 permanently skipped, ⚡ dry run (default `true`). These are Telegram’s allowed reaction emojis; the intuitive ✅/🔁/❌/🧪 set is rejected by the API. Reactions are best-effort and never affect betting.
+- `telegram_reactions_catch_up`: Also react to catch-up/backfilled tips (default `true`). Set `false` to only mark new live tips.
+- `retake_enabled`: Automatically retake tips marked 👀 (default `true`). Stops at the attempt budget or the kickoff deadline, then marks 👎.
+- `retake_max_attempts`: Maximum automatic/manual retake cycles per tip (default `3`). Set `0` to disable automatic retakes while keeping manual `/retake`.
+- `retake_interval_minutes`: Minutes between automatic retake cycles (default `30.0`). With the default 3 attempts, a tip can be retaken for up to 90 minutes, unless the kickoff deadline stops it first.
+- `retake_deadline_minutes_before_kickoff`: Stop retaking this many minutes before kickoff and mark 👎 (default `5.0`).
+- `retake_catch_up`: Also auto-retake catch-up/backfilled tips (default `false`). Manual `/retake` still works.
 - `odds_tolerance`: Allowed difference between tip odds and API odds
 - `allow_tennis`: Enable/disable Tennis betting
 - `allow_soccer`: Enable/disable Soccer/Football betting
@@ -278,12 +320,34 @@ default values are in the versioned `config.example.json`.
 - `allow_live`: Enable/disable live bets (default: true)
 - `allow_live_qualifying`: Allow live bets for qualifying draws (e.g. Roland-Garros qualies) even when `allow_live` is false (default: true)
 - `allow_league_mismatch_fallback`: When the tip's tournament name matches no feed league, still resolve the fixture from its participants alone (default: true). Tipsters misname competitions often, so this is on by default — but it defeats the league filter, so a loud warning is logged whenever it fires. Set to `false` to make a wrong-league tip skip instead.
+- `match_date_timezone`: IANA timezone used to interpret the date shown in a tip (default `"UTC"`). Bet2Invest displays kickoff times in UTC, so its dates are UTC dates. The parser's no-year year inference, the catch-up filter and the resolver's past-date guard all use this zone. Invalid names fall back to UTC. Change it only if you add a channel that displays local time.
 - `retry_attempts`: Number of retry attempts for event resolution
 - `retry_interval_minutes`: Minutes between retries
+- `quick_retry_attempts` / `quick_retry_delay_seconds`: Fast resolution/odds retries
 - `place_result_retry_attempts`: Number of retry attempts for bet placement
 - `place_result_retry_interval_minutes`: Minutes between bet placement retries
+- `quick_place_retry_attempts` / `quick_place_retry_delay_seconds`: Fast placement retries
+- `retry_by_class`: Partial `live` / `prematch` overrides for the eight timing
+  keys above. Missing keys fall back to the legacy global keys. There is no
+  `default` child; global keys are the default bucket. Example:
+
+  ```json
+  "retry_by_class": {
+    "live": {"retry_attempts": 1, "quick_place_retry_delay_seconds": 2.0},
+    "prematch": {"retry_attempts": 5}
+  }
+  ```
+
+  `place_confirm_poll_seconds`, `place_confirm_max_wait_seconds`,
+  `place_retry_on_rejection`, the confidence ladder, and HTTP/auth retries stay
+  global.
 - `tipster_settings`: Tipster-specific configurations
 - `channel_settings`: Per-channel overrides for stake settings
+- `auto_restart_enabled`: Opt-in daily restart (default `false`). When enabled, the bot disconnects at the configured time, lets in-flight bets finish within `bet_queue_shutdown_grace_seconds`, flushes state, and exits with code `2`.
+- `auto_restart_at`: Local wall-clock time in `HH:MM` form (default `"03:00"`). Invalid values disable the scheduler with a warning.
+- `auto_restart_timezone`: IANA timezone name such as `"Europe/Madrid"`, or `null` (default) for machine local time. Invalid names disable the scheduler with a warning. `tzdata` is installed as a dependency so this works on Windows and slim Linux images.
+
+A supervisor **must** relaunch the process on exit code `2`. Docker Compose already uses `restart: always`; for systemd use `Restart=on-failure` or `Restart=always`. Ambiguous DST times use the first occurrence; times that do not exist (spring-forward gap) skip to the next day.
 
 ### Environment Variables
 
@@ -295,7 +359,16 @@ default values are in the versioned `config.example.json`.
 | `FORWARDER_CHANNELS` | Channel(s) to forward bet information | No |
 | `LISTENER_CHANNELS` | Additional channel(s) to listen to | No |
 | `ASIANODDS_USERNAME` | AsianOdds account username | Yes |
-| `ASIANODDS_PASSWORD` | AsianOdds account password | Yes |
+| `ASIANODDS_PASSWORD` | Plain AsianOdds API password (the client hashes it for login) | Yes |
+| `CATCH_UP` | Replay messages missed while the bot was offline on startup (`true`/`false`, default `true`) | No |
+| `CATCH_UP_LIMIT` | Maximum missed messages replayed per channel on startup (default `5`) | No |
+
+Catch-up is deliberately conservative: it only replays tips whose match date is
+today or later. Tips for a fixture that is already in the past, a bet this bot
+has already recorded (the same deterministic bet signature), or a selection that
+is already running on the book are skipped before any forwarding, feed lookup or
+placement. An inconclusive running-bets check is left to the normal placement
+guard, which records it as replayable rather than consuming the message.
 
 ## How It Works
 
@@ -359,6 +432,9 @@ The bot creates debug files for troubleshooting:
 - `debug_matches_test.json`: Last matches/fixtures data retrieved
 
 These files can help diagnose issues with event resolution and odds retrieval.
+`debug_placebet_response.json` (full PlaceBet payload and bookmaker response) is
+**opt-in**: set `"debug_placebet_response": true` in `config.json` to enable it.
+It is never written by default.
 
 ## Security Notes
 
@@ -366,7 +442,7 @@ These files can help diagnose issues with event resolution and odds retrieval.
 - Keep API credentials secure
 - Use environment variables for sensitive data
 - Regularly rotate API credentials
-- AsianOdds passwords are MD5-hashed before transmission
+- Store the **plain** AsianOdds password in `.env`; the client computes the MD5 digest at login. Never store an already-hashed password unless you must preserve a legacy deployment.
 
 ## License
 

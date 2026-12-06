@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 import logging
+import math
 import re
 import time
 import unicodedata
@@ -8,12 +9,14 @@ import difflib
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, List
 from .logger import log_message, format_bet_context
+from .match_dates import match_date_is_in_the_past
 from .api import AsianOddsClient
 from .betting import (
     placement_entry_price,
     format_bookie_price_for_api,
     derive_game_type,
     derive_odds_name,
+    UnresolvedSelectionError,
 )
 from . import feed_mirror
 
@@ -521,13 +524,69 @@ def choose_unambiguous_match(
     return best_match, None
 
 
+# FIX-04: a requested tennis unit is a hard boundary. These helpers read the
+# unit tag from the raw name BEFORE `_name_for_matching` strips it, so no search
+# pass, fallback or final verification can silently cross Games <-> Sets.
+_UNIT_TAG_RE = re.compile(r"\(\s*(?:games?|sets?|jeux|manches?)\s*\)$", re.IGNORECASE)
+_ODDS_SLOT_RE = re.compile(r"^\w+\s+\d+(?:\.\d+)?$")
+
+
+def _requested_tennis_unit(bet_info: Dict[str, Any]) -> str:
+    """Normalised preferred resulting unit, or "" when the tip does not name one."""
+    return (bet_info.get("preferred_resulting_unit") or "").strip().lower()
+
+
+def _row_unit_tag(*names: Any) -> str:
+    """Return "sets"/"games" from a feed/tip name's trailing unit tag, if any."""
+    for name in names:
+        match = _UNIT_TAG_RE.search(str(name or "").strip())
+        if match:
+            tag = match.group(0).strip("()").strip().lower()
+            return "sets" if tag.startswith(("set", "manche")) else "games"
+    return ""
+
+
 def _feed_entry_has_unit(home_raw: str, away_raw: str, preferred_unit: str) -> bool:
-    combined = (home_raw + away_raw).lower()
-    if preferred_unit == "sets":
-        return "(sets)" in combined
-    if preferred_unit == "games":
-        return "(games)" in combined
-    return True
+    if preferred_unit not in ("sets", "games"):
+        return True
+    return _row_unit_tag(home_raw, away_raw) == preferred_unit
+
+
+def _row_players_match(match: Dict[str, Any], bet_info: Dict[str, Any]) -> bool:
+    """Whether a feed row names the tip's players in either order."""
+    h = _strip_api_team_name(match.get("HomeTeam", {}).get("Name", ""))
+    a = _strip_api_team_name(match.get("AwayTeam", {}).get("Name", ""))
+    if (
+        _participant_names_match(h, bet_info["home"])
+        and _participant_names_match(a, bet_info["away"])
+    ):
+        return True
+    return (
+        _participant_names_match(h, bet_info["away"])
+        and _participant_names_match(a, bet_info["home"])
+    )
+
+
+def _games_for_requested_unit(
+    games: List[Dict[str, Any]], bet_info: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """Re-check the tip's unit on an already-collected candidate list."""
+    unit = _requested_tennis_unit(bet_info)
+    if unit not in ("sets", "games"):
+        return list(games)
+    return [
+        game for game in games
+        if _feed_entry_has_unit(
+            game.get("HomeTeam", {}).get("Name", ""),
+            game.get("AwayTeam", {}).get("Name", ""),
+            unit,
+        )
+    ]
+
+
+def _game_has_requested_unit(game: Dict[str, Any], bet_info: Dict[str, Any]) -> bool:
+    """Final per-row check on the game a line was selected from."""
+    return _games_for_requested_unit([game], bet_info) == [game]
 
 
 def _collect_matching_games_for_bet(
@@ -693,6 +752,16 @@ def verify_resolved_players(bet_info: Dict[str, Any]) -> Optional[str]:
             "would bet."
         )
 
+    # FIX-04: compare the unit tags on the RAW names, before the normaliser
+    # below strips them. A Games tip resolved to a Sets row must never pass the
+    # final gate just because the player names match.
+    unit = _requested_tennis_unit(bet_info)
+    if unit in ("sets", "games") and not _feed_entry_has_unit(ao_home, ao_away, unit):
+        return (
+            f"Resolved wrong tennis unit: tip requests ({unit}) but API fixture "
+            f"is {ao_home} vs {ao_away} (no matching unit tag)"
+        )
+
     tip_home = _name_for_matching(bet_info.get("home"))
     tip_away = _name_for_matching(bet_info.get("away"))
     api_home = _name_for_matching(ao_home)
@@ -806,7 +875,12 @@ def _get_odds_by_position(bookie_odds_str: str, position: int) -> Optional[tuple
             if len(parts) > position:
                 m = re.match(r"(\w+)\s+([\d.]+)", parts[position].strip())
                 if m:
-                    return (m.group(1), float(m.group(2)))
+                    try:
+                        return (m.group(1), float(m.group(2)))
+                    except ValueError:
+                        # Malformed price: fail closed rather than propagate an
+                        # exception into placement (F13 1X2 slot guard).
+                        return None
     return None
 
 
@@ -840,13 +914,13 @@ def _candidate_filter(
     flags are the caller's skip-diagnosis inputs; the wrong-league flag can only be
     set when ``apply_league_filter`` is true.
 
-    The three ``apply_*`` / ``prematch_*`` switches reproduce the historical
-    difference between the first pass (all filters on; prematch refusal leaves a
-    reason) and the fallback pass (unit and league filters off; a prematch refusal
-    is silent). Keeping them explicit is the point -- the divergence is now a
-    parameter, not a second body.
+    The ``apply_*`` / ``prematch_*`` switches reproduce the historical
+    difference between the first pass (league filter on; prematch refusal leaves
+    a reason) and the fallback pass (league filter off; a prematch refusal is
+    silent). The unit filter is deliberately NOT one of those switches: FIX-04
+    makes (Games)/(Sets) a hard constraint in both passes.
     """
-    preferred_unit = (bet_info.get("preferred_resulting_unit") or "").strip().lower()
+    preferred_unit = _requested_tennis_unit(bet_info)
     candidates: List[Dict[str, Any]] = []
     players_seen_any = False
     players_seen_wrong_league = False
@@ -859,13 +933,12 @@ def _candidate_filter(
         if _is_derivative_market_event(home_name, away_name):
             continue
 
-        # Tennis: honour the (Sets)/(Games) preference when asked to.
-        if apply_unit_filter and preferred_unit in ("sets", "games"):
-            combined_raw = (home_raw + away_raw).lower()
-            if preferred_unit == "sets" and "(sets)" not in combined_raw:
-                continue
-            if preferred_unit == "games" and "(games)" not in combined_raw:
-                continue
+        # Tennis: a requested (Sets)/(Games) unit is never relaxed, including in
+        # the league-mismatch fallback (apply_unit_filter=False).
+        if preferred_unit in ("sets", "games") and not _feed_entry_has_unit(
+            home_raw, away_raw, preferred_unit
+        ):
+            continue
 
         # Participants must match; the tip may list them in the other order.
         if not (
@@ -918,43 +991,16 @@ def _candidate_filter(
 def _collect_matching_games(
     matches: List[Dict[str, Any]], bet_info: Dict[str, Any]
 ) -> List[Dict[str, Any]]:
-    """Every mirror row for the chosen fixture, preferring the tip's tennis unit.
+    """Every mirror row for the chosen fixture and the tip's tennis unit.
 
-    Replaces the four near-identical ``_unit_matches``/``_players_match`` closures
-    (one pair per pass). Falls back to dropping the unit filter when it would
-    otherwise select nothing -- the same fallback both copies had.
+    FIX-04: the old fallback dropped the (Games)/(Sets) filter when it left no
+    rows, so a Games tip with only Sets rows was placed on Sets. There is no
+    fallback across units: no requested-unit rows means no row at all, and the
+    caller turns that into a retryable skip.
     """
-    preferred_unit = (bet_info.get("preferred_resulting_unit") or "").strip().lower()
-
-    def _unit_matches(m: Dict[str, Any]) -> bool:
-        home_n = m.get("HomeTeam", {}).get("Name", "")
-        away_n = m.get("AwayTeam", {}).get("Name", "")
-        combined = (home_n + away_n).lower()
-        if preferred_unit == "sets":
-            return "(sets)" in combined
-        if preferred_unit == "games":
-            return "(games)" in combined
-        return True
-
-    def _players_match(m: Dict[str, Any]) -> bool:
-        h = _strip_api_team_name(m.get("HomeTeam", {}).get("Name", ""))
-        a = _strip_api_team_name(m.get("AwayTeam", {}).get("Name", ""))
-        if (
-            _participant_names_match(h, bet_info["home"])
-            and _participant_names_match(a, bet_info["away"])
-        ):
-            return True
-        if (
-            _participant_names_match(h, bet_info["away"])
-            and _participant_names_match(a, bet_info["home"])
-        ):
-            return True
-        return False
-
-    matching = [m for m in matches if _players_match(m) and _unit_matches(m)]
-    if not matching:
-        matching = [m for m in matches if _players_match(m)]
-    return matching
+    return _games_for_requested_unit(
+        [m for m in matches if _row_players_match(m, bet_info)], bet_info
+    )
 
 
 async def resolve_event_and_line(
@@ -963,6 +1009,8 @@ async def resolve_event_and_line(
     config: Optional[Dict[str, Any]] = None,
     *,
     silent: bool = False,
+    quick_attempts: Optional[int] = None,
+    quick_delay_seconds: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Resolve event and line information from AsianOdds API.
@@ -1038,16 +1086,38 @@ async def resolve_event_and_line(
         if 0 not in market_types_to_check:
             market_types_to_check = [0] + list(market_types_to_check)
 
-    # Quick-retry: feeds can fluctuate within seconds; retry up to 3 times
-    # with 5-second delays before giving up (only when not in silent mode).
-    _quick_retries = 3 if not silent else 0
+    # Quick-retry: feeds can fluctuate within seconds. Callers refreshing a
+    # line during a placement retry pass their classified timing here; all
+    # other callers keep the historical 3 x 5s behaviour.
+    if silent:
+        _quick_retries = 0
+        _quick_delay_seconds = 0.0
+    else:
+        try:
+            _quick_retries = max(
+                0,
+                int(3 if quick_attempts is None else quick_attempts),
+            )
+        except (TypeError, ValueError, OverflowError):
+            _quick_retries = 3
+        try:
+            _candidate_delay = float(
+                5.0 if quick_delay_seconds is None else quick_delay_seconds
+            )
+            _quick_delay_seconds = (
+                max(0.0, _candidate_delay)
+                if math.isfinite(_candidate_delay)
+                else 5.0
+            )
+        except (TypeError, ValueError, OverflowError):
+            _quick_delay_seconds = 5.0
     _quick_attempt = 0
 
     def _mirror_has_teams(mkt_type: int) -> bool:
         """True if the mirror already holds a line for this market matching the
         tip's teams (either order). Used to avoid per-tip GetFeeds calls so the
         account cursor can go stale and the poller receives full snapshots."""
-        preferred_unit = (bet_info.get("preferred_resulting_unit") or "").strip().lower()
+        preferred_unit = _requested_tennis_unit(bet_info)
         for match in feed_mirror.query_matches(sport_id, mkt_type):
             home_raw = match.get("HomeTeam", {}).get("Name", "")
             away_raw = match.get("AwayTeam", {}).get("Name", "")
@@ -1055,12 +1125,10 @@ async def resolve_event_and_line(
             away_name = _strip_api_team_name(away_raw)
             if _is_derivative_market_event(home_name, away_name):
                 continue
-            if preferred_unit in ("sets", "games"):
-                combined_raw = (home_raw + away_raw).lower()
-                if preferred_unit == "sets" and "(sets)" not in combined_raw:
-                    continue
-                if preferred_unit == "games" and "(games)" not in combined_raw:
-                    continue
+            if preferred_unit in ("sets", "games") and not _feed_entry_has_unit(
+                home_raw, away_raw, preferred_unit
+            ):
+                continue
             if (
                 _participant_names_match(home_name, bet_info["home"])
                 and _participant_names_match(away_name, bet_info["away"])
@@ -1239,6 +1307,29 @@ async def resolve_event_and_line(
                 await log_message(f"⚠️ {reason}.{ctx_part}")
             return None
 
+        # FIX-04: when the tip asked for a tennis unit, rows for the other unit
+        # are not an acceptable substitute. Diagnose that case explicitly and
+        # leave _no_retry unset so a later feed that offers the right unit can
+        # still be picked up.
+        unit = _requested_tennis_unit(bet_info)
+        if game_id is None and unit in ("sets", "games") and not bet_info.get("_skip_reason"):
+            seen_wrong_unit_only = False
+            for mkt in market_types_to_check:
+                for row in feed_mirror.query_matches(sport_id, mkt):
+                    if _row_players_match(row, bet_info):
+                        seen_wrong_unit_only = True
+                        if _game_has_requested_unit(row, bet_info):
+                            seen_wrong_unit_only = False
+                            break
+                if not seen_wrong_unit_only:
+                    break
+            if seen_wrong_unit_only:
+                bet_info["_skip_reason"] = (
+                    f"Tip requests the ({unit}) result, but AsianOdds only offers "
+                    "the other tennis unit for this fixture; refusing to bet a "
+                    "different unit"
+                )
+
         if game_id is None or league_id is None:
             if not bet_info.get("_skip_reason"):
                 home_d = _strip_tennis_unit_suffix(bet_info.get("home")) or bet_info.get("home", "")
@@ -1258,16 +1349,12 @@ async def resolve_event_and_line(
             # the fixture again — stop retrying instead of churning the API.
             match_date = bet_info.get("match_date")
             if match_date and not bet_info.get("_no_retry"):
-                try:
-                    md = datetime.strptime(str(match_date), "%Y-%m-%d").date()
-                    if md < datetime.now().date():
-                        bet_info["_no_retry"] = True
-                        base_reason = bet_info.get("_skip_reason") or "Match not found"
-                        bet_info["_skip_reason"] = (
-                            f"{base_reason} (match date {match_date} is in the past)"
-                        )
-                except (ValueError, TypeError):
-                    pass
+                if match_date_is_in_the_past(match_date, config):
+                    bet_info["_no_retry"] = True
+                    base_reason = bet_info.get("_skip_reason") or "Match not found"
+                    bet_info["_skip_reason"] = (
+                        f"{base_reason} (match date {match_date} is in the past)"
+                    )
 
             # Quick-retry: feeds can fluctuate within seconds. Retry a few times
             # with short delays before giving up (skip retries for league mismatch
@@ -1281,10 +1368,10 @@ async def resolve_event_and_line(
                 ctx = format_bet_context(bet_info)
                 ctx_part = f" {ctx}" if ctx else ""
                 if not silent:
-                    msg = f"⏳ Match not in feeds yet, quick-retry {_quick_attempt}/{_quick_retries} in 5s...{ctx_part}"
+                    msg = f"⏳ Match not in feeds yet, quick-retry {_quick_attempt}/{_quick_retries} in {_quick_delay_seconds:g}s...{ctx_part}"
                     await log_message(msg)
                 bet_info.pop("_skip_reason", None)
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(_quick_delay_seconds)
                 continue
 
             if not silent:
@@ -1321,9 +1408,15 @@ async def resolve_event_and_line(
         return None
     bet_info["gameType"] = game_type
 
-    # Derive oddsName for duplicate checking
-    bet_info["oddsName"] = derive_odds_name(game_type, bet_info)
-    
+    # Derive oddsName for duplicate checking. An explicit side we cannot map is
+    # a fail-closed skip, never a default to the opposite price slot.
+    try:
+        bet_info["oddsName"] = derive_odds_name(game_type, bet_info)
+    except UnresolvedSelectionError as exc:
+        bet_info["_skip_reason"] = str(exc)
+        bet_info["_no_retry"] = True
+        return None
+
     # Verify team mapping
     if bet_info.get("selection_type") != "draw" and matched_match:
         ao_home = matched_match.get("HomeTeam", {}).get("Name", "").strip()
@@ -1345,7 +1438,12 @@ async def resolve_event_and_line(
     # Update oddsName after team remapping to stay consistent. (X and H only, as
     # before: an Over/Under side is not remapped by the block above.)
     if bet_info["gameType"] in ("X", "H"):
-        bet_info["oddsName"] = derive_odds_name(bet_info["gameType"], bet_info)
+        try:
+            bet_info["oddsName"] = derive_odds_name(bet_info["gameType"], bet_info)
+        except UnresolvedSelectionError as exc:
+            bet_info["_skip_reason"] = str(exc)
+            bet_info["_no_retry"] = True
+            return None
     
     # Extract odds from the already-fetched matching_games (no extra API call needed)
     best_game_for_id = None
@@ -1358,6 +1456,10 @@ async def resolve_event_and_line(
         bookie_odds_str = ""
         preferred_bookie = None
         best_game_for_id = None
+
+        # FIX-04: re-check the requested unit on the collected candidates before
+        # HDP/OU/1X2 selection. Unit boundaries are never a search hint.
+        unit_games = _games_for_requested_unit(matching_games, bet_info)
         
         if market_lower in ("ml match", "ml set 1"):
             # Moneyline / 1X2 — use first game with non-empty 1X2 odds
@@ -1366,51 +1468,74 @@ async def resolve_event_and_line(
             #   Tennis ML:  "BEST=HomeBookie HomeOdds,AwayBookie AwayOdds,Bookie " (no draw)
             selection_type = bet_info.get("selection_type", "home")
             
-            for match in matching_games:
+            for match in unit_games:
                 key = "FullTimeOneXTwo" if is_full_time else "HalfTimeOneXTwo"
                 one_x_two = match.get(key, {})
                 odds_str = one_x_two.get("BookieOdds", "")
-                if odds_str:
-                    bookie_odds_str = odds_str
-                    
-                    # Determine if this is a 2-way (tennis) or 3-way (soccer) market
-                    # by checking if the BEST section has a valid 3rd value
-                    has_draw = False
-                    for section in bookie_odds_str.split(";"):
-                        if section.startswith("BEST="):
-                            parts = section.split("=", 1)[1].split(",")
-                            if len(parts) >= 3:
-                                third = parts[2].strip()
-                                # Valid if it has a bookie name AND odds value
-                                if re.match(r"\w+\s+[\d.]+", third):
-                                    has_draw = True
-                            break
-                    
-                    # Map selection to position
-                    if selection_type == "home":
-                        odds_position = 0
-                    elif selection_type == "draw":
-                        odds_position = 1  # Draw is always position 1 in 3-way
-                    elif selection_type == "away":
-                        odds_position = 2 if has_draw else 1  # Away is pos 2 (3-way) or pos 1 (2-way)
-                    else:
-                        odds_position = 0
-                    
-                    result = _get_odds_by_position(bookie_odds_str, odds_position)
-                    if result:
-                        preferred_bookie, api_odds = result
-                    else:
-                        best = _get_best_odds_from_bookie_string(bookie_odds_str)
-                        if best:
-                            preferred_bookie, api_odds = best
-                    best_game_for_id = match
+                if not odds_str:
+                    continue
+                bookie_odds_str = odds_str
+
+                # Determine whether the third BEST slot is a real price. A
+                # malformed/empty third slot must NOT make an away tip borrow the
+                # draw price (slot 1). Tennis ML is the documented 2-way case:
+                # a trailing bookie-only/empty third slot there is benign.
+                best_parts: List[str] = []
+                for section in odds_str.split(";"):
+                    if section.startswith("BEST="):
+                        best_parts = [p.strip() for p in section.split("=", 1)[1].split(",")]
+                        break
+                third_valid = (
+                    len(best_parts) >= 3 and bool(_ODDS_SLOT_RE.match(best_parts[2]))
+                )
+                is_tennis_ml = str(sport_id) == "3"
+
+                if selection_type == "home":
+                    odds_position = 0
+                elif selection_type == "draw":
+                    if is_tennis_ml or not third_valid:
+                        bet_info["_skip_reason"] = (
+                            "1X2 draw price slot is missing/malformed; refusing to "
+                            "substitute another outcome's price"
+                        )
+                        best_game_for_id = None
+                        break
+                    odds_position = 1  # Draw is position 1 in a 3-way market
+                elif selection_type == "away":
+                    if (not is_tennis_ml) and not third_valid:
+                        bet_info["_skip_reason"] = (
+                            "1X2 away price slot is missing/malformed; refusing to "
+                            "substitute the draw price"
+                        )
+                        best_game_for_id = None
+                        break
+                    odds_position = 2 if third_valid else 1
+                else:
+                    bet_info["_skip_reason"] = (
+                        f"Unknown selection {selection_type!r}; refusing to guess a price slot"
+                    )
+                    best_game_for_id = None
                     break
-                
+
+                result = _get_odds_by_position(odds_str, odds_position)
+                if result is None:
+                    # Fail closed: the old best-odds fallback silently substituted
+                    # the home slot when the selected slot could not be read.
+                    bet_info["_skip_reason"] = (
+                        f"Could not determine the {selection_type!r} 1X2 price slot; "
+                        "refusing to guess another slot"
+                    )
+                    best_game_for_id = None
+                    break
+                preferred_bookie, api_odds = result
+                best_game_for_id = match
+                break
+
         elif market_lower in ("hdp match", "hdp set 1"):
             sel_type = bet_info.get("selection_type", "home")
             if handicap is not None:
                 best_game_for_id = _find_hdp_game(
-                    matching_games,
+                    unit_games,
                     float(handicap),
                     sel_type,
                     is_full_time=is_full_time,
@@ -1446,7 +1571,7 @@ async def resolve_event_and_line(
             # Over/Under — only use a feed row that matches the tip line (e.g. 3.5, not 36)
             if handicap is not None:
                 best_game_for_id = _find_ou_game(
-                    matching_games,
+                    unit_games,
                     float(handicap),
                     is_full_time=is_full_time,
                 )
@@ -1465,6 +1590,26 @@ async def resolve_event_and_line(
                     f"Could not find Total Points line {handicap} in AsianOdds feeds (to avoid placing a wrong 35.x games market)"
                 )
                 bet_info["_no_retry"] = True
+
+        # FIX-04: final per-row check before any odds from this row are used.
+        if best_game_for_id is not None and not _game_has_requested_unit(
+            best_game_for_id, bet_info
+        ):
+            best_game_for_id = None
+
+        unit = _requested_tennis_unit(bet_info)
+        if (
+            best_game_for_id is None
+            and unit in ("sets", "games")
+            and (not unit_games or not bet_info.get("_skip_reason"))
+        ):
+            # Only a *unit* absence is retryable. A line mismatch on the right
+            # unit keeps its own (non-retryable) reason from HDP/OU selection.
+            bet_info["_skip_reason"] = (
+                f"Requested ({unit}) line not found in AsianOdds feeds; refusing "
+                "to substitute the other tennis unit"
+            )
+            bet_info.pop("_no_retry", None)
         
         # Store odds info
         bet_info["api_odds"] = api_odds
@@ -1482,6 +1627,11 @@ async def resolve_event_and_line(
         bet_info["ao_away"] = display_match.get("AwayTeam", {}).get("Name", "")
         bet_info["is_live"] = display_match.get("IsLive", 0) == 1
         bet_info["start_time"] = display_match.get("StartTime")
+        try:
+            if bet_info["start_time"]:
+                bet_info["kickoff_ts"] = float(bet_info["start_time"]) / 1000.0
+        except (TypeError, ValueError, OverflowError):
+            pass
 
         if bet_info.get("_skip_reason") and bet_info.get("_no_retry"):
             if not silent:
@@ -1494,9 +1644,12 @@ async def resolve_event_and_line(
         # No line with a real GameId for this market. Calling GetPlacementInfo
         # with the MatchId would always return empty and permanently reject the
         # bet; return a retry-able skip instead (pre-match may get priced later).
-        bet_info["_skip_reason"] = (
-            "No odds line for this market found in AsianOdds feeds yet; will retry"
-        )
+        if not bet_info.get("_skip_reason"):
+            # Keep a specific refusal (e.g. an unreadable 1X2 price slot) intact
+            # so the operator can see why the line was rejected.
+            bet_info["_skip_reason"] = (
+                "No odds line for this market found in AsianOdds feeds yet; will retry"
+            )
         return None
 
     # Get placement info for accurate odds and stake limits. The mirror can hold

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import logging
+import math
 import re
 from enum import Enum
 from typing import Any, Dict, Optional
@@ -129,9 +130,16 @@ async def enrich_from_odds(client: AsianOddsClient, bet_info: Dict[str, Any]) ->
             )
             feed_mirror.merge_feeds(sport_id, market_type_id, feeds_data)
         except Exception as exc:
-            if "429" in str(exc) and bet_info.get("handicap") and bet_info.get("odds"):
-                logger.warning("GetFeeds rate-limited; using parsed tip line/odds: %s", exc)
-                return True
+            if "429" in str(exc):
+                # The tip's own handicap/odds are an *unverified claim*, not feed
+                # data. Returning True here used to mark the odds as enriched and
+                # let a real placement proceed with prices nobody confirmed.
+                logger.warning(
+                    "GetFeeds rate-limited (429); tip line/odds are not verified, "
+                    "deferring enrichment: %s", exc
+                )
+                bet_info["_odds_unverified"] = True
+                return False
             raise
         
         # Find the matching game in feeds
@@ -384,16 +392,23 @@ def _flip_side(side: Optional[str]) -> Optional[str]:
 
 
 def _line_value(v: Any) -> Optional[float]:
-    """Parse a handicap/goal line to a float, or ``None`` when not a number."""
+    """Parse a handicap/goal line to a finite float, or ``None`` when unusable.
+
+    ``nan``/``inf`` parse successfully but compare false against every line, so
+    a duplicate guard fed one would silently treat the candidate as a different
+    line. ``None`` makes the line unknown, which fails closed under the guard
+    policy instead of missing a duplicate.
+    """
     if v is None:
         return None
     s = str(v).strip()
     if not s:
         return None
     try:
-        return float(s)
+        parsed = float(s)
     except (TypeError, ValueError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def is_duplicate_running_bet(

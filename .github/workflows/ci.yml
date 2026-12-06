@@ -49,6 +49,16 @@ jobs:
       - name: Run the suite
         run: python -m pytest -q
 
+      # T-CI-01: the corpus and decision baselines are the behavioural freeze
+      # for parser/resolver/guard changes. pytest checks them too, but running
+      # the recorders in --check mode keeps the documented gate explicit and
+      # makes a stale or hand-edited baseline fail with a clear message. Both
+      # scripts are read-only under --check.
+      - name: Verify recorded baselines (read-only)
+        run: |
+          python tests/record_corpus_baseline.py --check
+          python tests/record_decisions_baseline.py --check
+
       # F44 (plan 5.3). config.json is local operator runtime state, not
       # configuration: untracked and gitignored, with config.example.json as the
       # versioned reference. Because a test that writes the repository config is

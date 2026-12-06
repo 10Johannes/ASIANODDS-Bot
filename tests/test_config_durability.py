@@ -508,7 +508,7 @@ class TestSaveConfig:
         before = json.dumps(config_mod.DEFAULT_CONFIG, sort_keys=True)
 
         cfg = config_mod.load_config()
-        for key in ("channel_settings", "feed_mirror_sports", "tipster_settings"):
+        for key in ("channel_settings", "feed_mirror_sports", "tipster_settings", "retry_by_class"):
             assert cfg[key] is not config_mod.DEFAULT_CONFIG[key], (
                 f"{key} is aliased to DEFAULT_CONFIG; a shallow copy leaked it"
             )

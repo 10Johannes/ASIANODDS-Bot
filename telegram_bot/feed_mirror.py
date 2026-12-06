@@ -62,10 +62,16 @@ def _entry_key(
     return (int(sports_type), int(market_type_id), int(match_id), int(game_id))
 
 
-def merge_feeds(sports_type: int, market_type_id: int, feeds_data: Dict[str, Any]) -> None:
-    """Upsert every line from a GetFeeds response into the mirror; drop removals."""
+def merge_feeds(sports_type: int, market_type_id: int, feeds_data: Dict[str, Any]) -> int:
+    """Upsert every line from a GetFeeds response into the mirror; drop removals.
+
+    Returns the number of active fixtures merged. Removals are applied but do not
+    count as fresh data: a successful call carrying only empty/deleted payloads
+    must not make the mirror look healthy.
+    """
     result = feeds_data.get("Result") or {}
     sports = result.get("Sports") or []
+    merged = 0
     with _LOCK:
         for sport_data in sports:
             for match in sport_data.get("MatchGames") or []:
@@ -78,6 +84,8 @@ def merge_feeds(sports_type: int, market_type_id: int, feeds_data: Dict[str, Any
                     _MIRROR.pop(key, None)
                 else:
                     _MIRROR[key] = match
+                    merged += 1
+    return merged
 
 
 def query_matches(sports_type: int, market_type_id: int) -> List[Dict[str, Any]]:
@@ -96,7 +104,7 @@ def total_entries() -> int:
 
 
 def _mark_refreshed(at: Optional[float] = None) -> None:
-    """Record that a poll cycle completed with at least one successful call."""
+    """Record that a poll cycle actually populated the mirror with fixtures."""
     global _LAST_REFRESH_TS
     with _LOCK:
         _LAST_REFRESH_TS = time.time() if at is None else float(at)
@@ -203,6 +211,7 @@ async def run_feed_maintenance(
 
         try:
             refreshed = False
+            merged_count = 0
             for st in sports:
                 for mkt in market_types:
                     try:
@@ -210,14 +219,19 @@ async def run_feed_maintenance(
                             sports_type=int(st),
                             market_type_id=int(mkt),
                         )
-                        merge_feeds(int(st), int(mkt), feeds_data)
+                        merged_count += merge_feeds(int(st), int(mkt), feeds_data) or 0
                         refreshed = True
                     except Exception as exc:
                         logger.warning("Feed mirror poll failed (sport %s, market %s): %s", st, mkt, exc)
-            if refreshed:
-                # F12: only a cycle that actually reached the API counts as fresh;
-                # a cycle where every call failed leaves the health signal stale.
+            if refreshed and merged_count > 0 and total_entries() > 0:
+                # F12/F13: a call that succeeded but returned nothing is not a
+                # refresh. Marking it fresh would hide a cursor/semantics change
+                # while the mirror quietly fills with holes.
                 _mark_refreshed()
+            elif refreshed and merged_count <= 0:
+                logger.warning(
+                    "Feed mirror poll returned no fixtures; keeping the mirror stale"
+                )
             try:
                 cleanup()
             except Exception:

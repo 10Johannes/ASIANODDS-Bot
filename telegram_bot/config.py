@@ -1,11 +1,21 @@
 import copy
 import json
+import logging
+import math
 import os
 import threading
 from typing import Dict, Any, Optional, Tuple
 
 from .atomic_io import atomic_write_json, backup_path_for, read_json_or
+from .match_dates import DEFAULT_MATCH_DATE_TIMEZONE, normalize_match_date_timezone
 from .metrics import record_config_load_failure
+from .retry_rules import (
+    ALL_RETRY_KEYS,
+    coerce_retry_value,
+    normalize_retry_overrides,
+)
+
+logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 CONFIG_FILE = os.path.join(_PROJECT_ROOT, "config.json")
@@ -68,6 +78,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # but it silently defeats the league filter, so it is now explicit here and
     # fires loudly in the log. Set false to make a wrong-league tip skip.
     "allow_league_mismatch_fallback": True,
+    # IANA timezone used to interpret the date shown in a tip. Bet2Invest
+    # displays kickoff times in UTC, so match_date is a UTC date. Set this to
+    # another zone only when a channel displays local time. Invalid names fall
+    # back to UTC at load time.
+    "match_date_timezone": DEFAULT_MATCH_DATE_TIMEZONE,
     # Optional per-sport overrides for bet type preference.
     # Keys: "tennis" | "soccer" | "basketball" | "rugby_union"
     # Values: "prematch" | "live" | "both"
@@ -85,6 +100,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Fast retries in seconds for place-bet failures (e.g., stale line right after tip arrives).
     "quick_place_retry_attempts": 2,
     "quick_place_retry_delay_seconds": 5.0,
+    # Partial live/prematch overrides for the eight timing keys above. Missing
+    # keys fall back to the legacy global keys (the "default" bucket). There is
+    # deliberately no "default" child: global keys are the default bucket.
+    "retry_by_class": {
+        "live": {},
+        "prematch": {},
+    },
     # After PlaceBet returns "sent for placement", poll until the bookie accepts or rejects.
     "place_confirm_max_wait_seconds": 90.0,
     "place_confirm_poll_seconds": 5.0,
@@ -97,6 +119,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Max concurrent placements (default 1 = fully serial). With >1, only bets
     # with DIFFERENT bet_signatures run concurrently; identical tips still serialize.
     "bet_queue_max_parallel": 1,
+    # Seconds an in-flight placement is allowed to finish during shutdown (the
+    # auto-restart path and Ctrl-C both drain the queue). Floored at 3 seconds
+    # at the point of use so a tiny or zero value cannot abandon a placement
+    # whose reference is still on its way back from the bookie.
+    "bet_queue_shutdown_grace_seconds": 30.0,
     # F3 (plan section 5.4): crash recovery for in-flight placements. pending/
     # records every accepted placement until a terminal outcome lands; when a
     # previous process died mid-placement the record survives, and on startup
@@ -118,6 +145,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "feed_mirror_sports": [1, 3],
     "feed_mirror_market_types": [0, 1, 2],
     "feed_mirror_interval": 240.0,
+    # Opt-in daily restart. The process exits with code 2 after the normal
+    # shutdown sequence so a supervisor (Docker/systemd/wrapper) relaunches it.
+    # ``auto_restart_timezone`` is an IANA name; null means machine local time.
+    "auto_restart_enabled": False,
+    "auto_restart_at": "03:00",
+    "auto_restart_timezone": None,
     # Force modes
     "force_outgoing": False,
     "force_incoming": False,
@@ -147,6 +180,18 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # the package default, ``bot2bet.log``).
     "log_to_file": False,
     "log_file": "",
+    # Telegram reaction status markers on the original tip message:
+    # 👍 taken, 👀 retakeable, 👎 permanently skipped, ⚡ dry run.
+    # Reactions are best-effort and never affect betting.
+    "telegram_reactions_enabled": True,
+    "telegram_reactions_catch_up": True,
+    # Automatic retake of 👀 tips. Stop when the attempt budget or the kickoff
+    # deadline is reached, then mark 👎. Manual /retake consumes the same budget.
+    "retake_enabled": True,
+    "retake_max_attempts": 3,
+    "retake_interval_minutes": 30.0,
+    "retake_deadline_minutes_before_kickoff": 5.0,
+    "retake_catch_up": False,
     # Tipster-specific settings
     "tipster_settings": {
         "default": {
@@ -154,7 +199,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "min_stake": 5,
             "max_stake": 20,
             "min_unit": 1,
-            "max_unit": 2
+            "max_unit": 2,
+            "raise_to_bookie_minimum": False,
         }
     }
 }
@@ -326,9 +372,14 @@ def _normalize_config(data: Dict[str, Any], trusted: bool) -> Dict[str, Any]:
     merged["allow_basketball"] = _coerce_bool(merged.get("allow_basketball", DEFAULT_CONFIG["allow_basketball"]), DEFAULT_CONFIG["allow_basketball"])
     merged["allow_rugby_union"] = _coerce_bool(merged.get("allow_rugby_union", DEFAULT_CONFIG["allow_rugby_union"]), DEFAULT_CONFIG["allow_rugby_union"])
     
-    # Backward compatibility: migrate allow_pregame to allow_prematch
-    if "allow_pregame" in merged and "allow_prematch" not in merged:
-        merged["allow_prematch"] = merged.pop("allow_pregame")
+    # Backward compatibility: migrate allow_pregame to allow_prematch.
+    # Test the RAW data (F51-style): ``merged`` always contains allow_prematch
+    # from DEFAULT_CONFIG, so checking it can never detect a legacy override.
+    # An explicit allow_prematch wins when both keys are present; the legacy
+    # key is removed either way, matching save_config's migration.
+    if "allow_pregame" in data and "allow_prematch" not in data:
+        merged["allow_prematch"] = data["allow_pregame"]
+    merged.pop("allow_pregame", None)
 
     # Normalize global bet-type toggles.
     merged["allow_prematch"] = _coerce_bool(merged.get("allow_prematch", DEFAULT_CONFIG["allow_prematch"]), DEFAULT_CONFIG["allow_prematch"])
@@ -341,45 +392,33 @@ def _normalize_config(data: Dict[str, Any], trusted: bool) -> Dict[str, Any]:
         merged.get("allow_league_mismatch_fallback", DEFAULT_CONFIG["allow_league_mismatch_fallback"]),
         DEFAULT_CONFIG["allow_league_mismatch_fallback"],
     )
+    merged["match_date_timezone"] = normalize_match_date_timezone(
+        merged.get("match_date_timezone", DEFAULT_CONFIG["match_date_timezone"])
+    )
 
     # Normalize per-sport bet-type overrides.
     merged["bettype_by_sport"] = _normalize_bettype_by_sport(merged.get("bettype_by_sport"))
 
-    # Normalize retry/force settings so runtime behavior is deterministic.
-    try:
-        merged["retry_attempts"] = int(max(0, merged.get("retry_attempts", DEFAULT_CONFIG["retry_attempts"])))
-    except Exception:
-        merged["retry_attempts"] = DEFAULT_CONFIG["retry_attempts"]
-    try:
-        merged["retry_interval_minutes"] = float(max(0, merged.get("retry_interval_minutes", DEFAULT_CONFIG["retry_interval_minutes"])))
-    except Exception:
-        merged["retry_interval_minutes"] = DEFAULT_CONFIG["retry_interval_minutes"]
-    try:
-        merged["quick_retry_attempts"] = int(max(0, merged.get("quick_retry_attempts", DEFAULT_CONFIG["quick_retry_attempts"])))
-    except Exception:
-        merged["quick_retry_attempts"] = DEFAULT_CONFIG["quick_retry_attempts"]
-    try:
-        merged["quick_retry_delay_seconds"] = float(max(0, merged.get("quick_retry_delay_seconds", DEFAULT_CONFIG["quick_retry_delay_seconds"])))
-    except Exception:
-        merged["quick_retry_delay_seconds"] = DEFAULT_CONFIG["quick_retry_delay_seconds"]
-    try:
-        merged["place_result_retry_attempts"] = int(max(0, merged.get("place_result_retry_attempts", DEFAULT_CONFIG["place_result_retry_attempts"])))
-    except Exception:
-        merged["place_result_retry_attempts"] = DEFAULT_CONFIG["place_result_retry_attempts"]
-    try:
-        merged["place_result_retry_interval_minutes"] = float(max(0, merged.get("place_result_retry_interval_minutes", DEFAULT_CONFIG["place_result_retry_interval_minutes"])))
-    except Exception:
-        merged["place_result_retry_interval_minutes"] = DEFAULT_CONFIG["place_result_retry_interval_minutes"]
-    try:
-        merged["quick_place_retry_attempts"] = int(max(0, merged.get("quick_place_retry_attempts", DEFAULT_CONFIG["quick_place_retry_attempts"])))
-    except Exception:
-        merged["quick_place_retry_attempts"] = DEFAULT_CONFIG["quick_place_retry_attempts"]
-    try:
-        merged["quick_place_retry_delay_seconds"] = float(max(0, merged.get("quick_place_retry_delay_seconds", DEFAULT_CONFIG["quick_place_retry_delay_seconds"])))
-    except Exception:
-        merged["quick_place_retry_delay_seconds"] = DEFAULT_CONFIG["quick_place_retry_delay_seconds"]
-    merged["force_outgoing"] = bool(merged.get("force_outgoing", DEFAULT_CONFIG["force_outgoing"]))
-    merged["force_incoming"] = bool(merged.get("force_incoming", DEFAULT_CONFIG["force_incoming"]))
+    # Normalize retry settings so runtime behavior is deterministic. NaN/Inf are
+    # rejected rather than allowed to become an unbounded wait.
+    for key in ALL_RETRY_KEYS:
+        default = DEFAULT_CONFIG[key]
+        merged[key] = coerce_retry_value(key, merged.get(key, default), default)
+
+    # Live/prematch overrides are partial. Rebuild both buckets every load:
+    # ``merged.update(data)`` above is shallow, so a user document containing
+    # only ``retry_by_class.live`` would otherwise erase the default
+    # ``prematch`` sibling.
+    merged["retry_by_class"] = normalize_retry_overrides(
+        merged.get("retry_by_class"),
+        DEFAULT_CONFIG,
+        warn=lambda message: logger.warning("[config] %s", message),
+    )
+    # Force flags are operator-edited too: use the same string-aware parser as
+    # every other boolean knob. ``bool("false")`` is True, which would silently
+    # force a direction the operator meant to disable.
+    for key in ("force_outgoing", "force_incoming", "auto_restart_enabled"):
+        merged[key] = _coerce_bool(merged.get(key, DEFAULT_CONFIG[key]), DEFAULT_CONFIG[key])
     merged["fail_closed_on_unknown_guard"] = _coerce_bool(
         merged.get(
             "fail_closed_on_unknown_guard",
@@ -393,6 +432,20 @@ def _normalize_config(data: Dict[str, Any], trusted: bool) -> Dict[str, Any]:
         ))
     except Exception:
         merged["session_timeout_seconds"] = DEFAULT_CONFIG["session_timeout_seconds"]
+
+    # Shutdown grace for the placement queue. The point of use already floors
+    # this at 3 seconds; normalize here too so a hand-edited string/NaN cannot
+    # reach the drain with an unusable value.
+    try:
+        grace = float(merged.get(
+            "bet_queue_shutdown_grace_seconds",
+            DEFAULT_CONFIG["bet_queue_shutdown_grace_seconds"],
+        ))
+        if not math.isfinite(grace):
+            raise ValueError("non-finite grace")
+    except Exception:
+        grace = float(DEFAULT_CONFIG["bet_queue_shutdown_grace_seconds"])
+    merged["bet_queue_shutdown_grace_seconds"] = max(3.0, grace)
 
     try:
         gmo = float(merged.get("global_min_odds", DEFAULT_CONFIG["global_min_odds"]))
@@ -419,6 +472,32 @@ def _normalize_config(data: Dict[str, Any], trusted: bool) -> Dict[str, Any]:
         DEFAULT_CONFIG["log_to_file"],
     )
     merged["log_file"] = str(merged.get("log_file") or "")
+    for key in ("telegram_reactions_enabled", "telegram_reactions_catch_up"):
+        merged[key] = _coerce_bool(
+            merged.get(key, DEFAULT_CONFIG[key]), DEFAULT_CONFIG[key]
+        )
+    merged["retake_enabled"] = _coerce_bool(
+        merged.get("retake_enabled", DEFAULT_CONFIG["retake_enabled"]),
+        DEFAULT_CONFIG["retake_enabled"],
+    )
+    merged["retake_catch_up"] = _coerce_bool(
+        merged.get("retake_catch_up", DEFAULT_CONFIG["retake_catch_up"]),
+        DEFAULT_CONFIG["retake_catch_up"],
+    )
+    try:
+        merged["retake_max_attempts"] = max(
+            0, int(merged.get("retake_max_attempts", DEFAULT_CONFIG["retake_max_attempts"]))
+        )
+    except (TypeError, ValueError, OverflowError):
+        merged["retake_max_attempts"] = DEFAULT_CONFIG["retake_max_attempts"]
+    for key in ("retake_interval_minutes", "retake_deadline_minutes_before_kickoff"):
+        try:
+            value = float(merged.get(key, DEFAULT_CONFIG[key]))
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("invalid retake timing")
+        except (TypeError, ValueError, OverflowError):
+            value = float(DEFAULT_CONFIG[key])
+        merged[key] = value
 
     # Fail closed when the file could not be trusted (F43).
     #
@@ -485,8 +564,49 @@ def save_config(cfg: Dict[str, Any]) -> None:
         cfg.get("allow_league_mismatch_fallback", DEFAULT_CONFIG["allow_league_mismatch_fallback"]),
         DEFAULT_CONFIG["allow_league_mismatch_fallback"],
     )
+    cfg["match_date_timezone"] = normalize_match_date_timezone(
+        cfg.get("match_date_timezone", DEFAULT_CONFIG["match_date_timezone"])
+    )
     cfg["bettype_by_sport"] = _normalize_bettype_by_sport(cfg.get("bettype_by_sport"))
-    
+    for key in ("telegram_reactions_enabled", "telegram_reactions_catch_up"):
+        cfg[key] = _coerce_bool(
+            cfg.get(key, DEFAULT_CONFIG[key]), DEFAULT_CONFIG[key]
+        )
+    cfg["retake_enabled"] = _coerce_bool(
+        cfg.get("retake_enabled", DEFAULT_CONFIG["retake_enabled"]),
+        DEFAULT_CONFIG["retake_enabled"],
+    )
+    cfg["retake_catch_up"] = _coerce_bool(
+        cfg.get("retake_catch_up", DEFAULT_CONFIG["retake_catch_up"]),
+        DEFAULT_CONFIG["retake_catch_up"],
+    )
+    try:
+        cfg["retake_max_attempts"] = max(
+            0, int(cfg.get("retake_max_attempts", DEFAULT_CONFIG["retake_max_attempts"]))
+        )
+    except (TypeError, ValueError, OverflowError):
+        cfg["retake_max_attempts"] = DEFAULT_CONFIG["retake_max_attempts"]
+    for key in ("retake_interval_minutes", "retake_deadline_minutes_before_kickoff"):
+        try:
+            value = float(cfg.get(key, DEFAULT_CONFIG[key]))
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("invalid retake timing")
+        except (TypeError, ValueError, OverflowError):
+            value = float(DEFAULT_CONFIG[key])
+        cfg[key] = value
+
+    # Retry overrides must be as safe to save as they are to load. Commands
+    # validate before calling us, but direct callers/tests can still hand in a
+    # raw dict, so normalize both the legacy keys and the partial class buckets.
+    for key in ALL_RETRY_KEYS:
+        default = DEFAULT_CONFIG[key]
+        cfg[key] = coerce_retry_value(key, cfg.get(key, default), default)
+    cfg["retry_by_class"] = normalize_retry_overrides(
+        cfg.get("retry_by_class"),
+        DEFAULT_CONFIG,
+        warn=lambda message: logger.warning("[config] %s", message),
+    )
+
     # Migrate old allow_pregame to allow_prematch when saving
     if "allow_pregame" in cfg:
         if "allow_prematch" not in cfg:

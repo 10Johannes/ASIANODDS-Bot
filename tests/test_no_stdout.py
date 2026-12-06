@@ -19,6 +19,7 @@ Run: python -m pytest tests/test_no_stdout.py -q
 or:  python tests/test_no_stdout.py
 """
 from __future__ import annotations
+import copy
 
 import ast
 import contextlib
@@ -45,7 +46,7 @@ SUCCESS_TIP = """➡️ 🎯 New tip from OfficialPlay
 
 
 def _cfg() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["tipster_settings"] = {}
     cfg["api_sport_ids"] = {}
     return cfg

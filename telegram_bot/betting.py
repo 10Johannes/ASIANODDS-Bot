@@ -96,6 +96,16 @@ class UnresolvedMarketError(ValueError):
     """
 
 
+class UnresolvedSelectionError(ValueError):
+    """Raised when an explicit selection_type names an unknown side.
+
+    Defaulting an unrecognised side to ``AwayOdds`` bet the opposite outcome
+    from the tip whenever a new/renamed selection appeared. An explicit side we
+    cannot map is an error, never a guess. (A wholly absent selection is kept
+    legacy-compatible for callers that derive the side later, e.g. the resolver.)
+    """
+
+
 def derive_game_type(market_type: Any) -> Optional[str]:
     """Return the AsianOdds game type for a parser ``market_type``, or ``None``.
 
@@ -109,17 +119,67 @@ def derive_game_type(market_type: Any) -> Optional[str]:
     return GAME_TYPE_BY_MARKET.get(str(market_type).strip().lower())
 
 
+_X_ODDS_SLOTS = {"home": "HomeOdds", "draw": "DrawOdds", "away": "AwayOdds"}
+_H_ODDS_SLOTS = {"home": "HomeOdds", "away": "AwayOdds"}
+_O_ODDS_SLOTS = {"over": "OverOdds", "under": "UnderOdds"}
+
+
+def _explicit_selection(bet_info: Dict[str, Any]) -> Optional[str]:
+    """Normalise an explicitly supplied side, or ``None`` when not supplied."""
+    value = bet_info.get("selection_type")
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    return text or None
+
+
 def derive_odds_name(game_type: str, bet_info: Dict[str, Any]) -> str:
-    """Return the OddsName slot for the selected side of a known game type."""
+    """Return the OddsName slot for the selected side of a known game type.
+
+    An explicit but unrecognised side raises :class:`UnresolvedSelectionError`
+    instead of silently becoming ``AwayOdds``/``UnderOdds``. A missing side
+    remains legacy-compatible: the resolver derives it from player names later,
+    and callers that actually place a bet still validate the final slot.
+    """
+    selection = _explicit_selection(bet_info)
     if game_type == "X":
-        selection = bet_info.get("selection_type")
-        if selection == "draw":
-            return "DrawOdds"
-        return "HomeOdds" if selection == "home" else "AwayOdds"
+        if selection is None:
+            return "AwayOdds"
+        if selection not in _X_ODDS_SLOTS:
+            raise UnresolvedSelectionError(
+                f"unknown selection_type {bet_info.get('selection_type')!r} for 1X2"
+            )
+        return _X_ODDS_SLOTS[selection]
     if game_type == "O":
-        side = (bet_info.get("side") or bet_info.get("selection_type", "OVER")).upper()
-        return "OverOdds" if side == "OVER" else "UnderOdds"
-    return "HomeOdds" if bet_info.get("selection_type") == "home" else "AwayOdds"
+        side_value = bet_info.get("side")
+        if side_value is not None and str(side_value).strip():
+            side = str(side_value).strip().lower()
+        elif selection in _O_ODDS_SLOTS:
+            side = selection
+        elif selection in (None, "home", "away", "draw"):
+            # Legacy callers use a generic home/away selection for every market
+            # type and let the parser set ``side`` for totals. Such a value is
+            # not an Over/Under side, but it is also not an *unknown* side:
+            # keep the historical OverOdds default rather than fail a known
+            # market (F36) because of an unrelated field.
+            return "OverOdds"
+        else:
+            side = selection
+        if side not in _O_ODDS_SLOTS:
+            raise UnresolvedSelectionError(
+                f"unknown total side {side_value if side_value not in (None, '') else bet_info.get('selection_type')!r} "
+                "for Over/Under"
+            )
+        return _O_ODDS_SLOTS[side]
+    if game_type == "H":
+        if selection is None:
+            return "AwayOdds"
+        if selection not in _H_ODDS_SLOTS:
+            raise UnresolvedSelectionError(
+                f"unknown selection_type {bet_info.get('selection_type')!r} for Handicap"
+            )
+        return _H_ODDS_SLOTS[selection]
+    raise UnresolvedMarketError(f"unknown game type {game_type!r}")
 
 
 
@@ -273,6 +333,21 @@ def build_place_bet_payload(bet_info: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
+def _debug_placebet_response_enabled() -> bool:
+    """Whether an operator explicitly enabled the raw PlaceBet response dump.
+
+    The debug file contains a full payload plus bookmaker response. Writing it
+    unconditionally made every live placement leak diagnostic data to disk;
+    opt-in configuration keeps the diagnostic available without making it the
+    default. Any config read failure fails closed (no dump).
+    """
+    try:
+        from .config import load_config
+        return bool(load_config().get("debug_placebet_response", False))
+    except Exception:
+        return False
+
+
 def _as_finite_odds(value: Any) -> Optional[float]:
     """Parse ``value`` as a float, or ``None`` when it is missing or not finite.
 
@@ -353,12 +428,13 @@ def place_bet(client: AsianOddsClient, bet_info: Dict[str, Any]) -> Dict[str, An
             )
         finally:
             record_placement((time.perf_counter() - started) * 1000.0)
-        # Save the full response for debugging
-        try:
-            with open("debug_placebet_response.json", "w", encoding="utf-8") as f:
-                json.dump({"payload": payload, "response": result}, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
+        # Save the full response only when explicitly enabled in config.json.
+        if _debug_placebet_response_enabled():
+            try:
+                with open("debug_placebet_response.json", "w", encoding="utf-8") as f:
+                    json.dump({"payload": payload, "response": result}, f, indent=2, ensure_ascii=False)
+            except Exception:
+                logger.warning("could not write debug_placebet_response.json", exc_info=True)
         return result
     except Exception as e:
         # Log the payload and error for debugging (F25: through the logger, so
@@ -371,21 +447,13 @@ def place_bet(client: AsianOddsClient, bet_info: Dict[str, Any]) -> Dict[str, An
 def extract_placement_reference(place_result: Dict[str, Any]) -> str:
     """Return BetPlacementReference from a PlaceBet response, if present.
 
-    F45. The response shape was contested: the sibling reader
-    ``is_bet_submitted_ao`` ITERATES a LIST at ``Result.PlacementData`` (requiring
-    ``PlacedSuccessfully is True`` and ``ReturnCode == 0``), while other readers
-    look for a FLAT ``Result.BetPlacementReference``. Only one can match the real
-    API. If the nested shape is the real one and this only read the flat key, it
-    would return "" for every placement, so ``_store_placement_reference`` would
-    never set ``_last_placement_reference`` and the timeout re-place refusal --
-    the one guard that fails CLOSED -- would be silently unreachable. That is a
-    double-bet path.
-
-    Until a captured response settles the shape, this accepts BOTH so neither
-    reader can silently lose the reference. That turns the failure mode into
-    "guard fires more often than necessary" rather than "guard never fires", and
-    is pinned by ``tests/test_placebet_shape.py``. ``api.py`` is the tie-breaker
-    that says ``PlacementData`` is real (it refuses a Result without it).
+    The documented PlaceBet shape puts ``BetPlacementReference`` FLAT under
+    ``Result``; that is canonical here. Older/captured responses put it inside a
+    ``Result.PlacementData`` list, so the nested shape stays supported as a
+    compatibility path. Accepting both matters: if this reader lost the reference
+    the timeout re-place refusal (the one guard that fails CLOSED) would be
+    silently unreachable -- a double-bet path. Both readers therefore agree on
+    either shape; pinned by ``tests/test_placebet_shape.py``.
 
     See dry_run.synthetic_place_result, which populates both keys for the same
     reason.
@@ -423,19 +491,28 @@ def is_bet_submitted_ao(result: Optional[Dict[str, Any]]) -> bool:
     if result.get("Code", 0) < 0:
         return False
 
-    ao_result = result.get("Result", {})
-    placement_data = ao_result.get("PlacementData", [])
-
-    if not placement_data:
+    ao_result = result.get("Result")
+    if not isinstance(ao_result, dict):
         return False
 
-    for pd in placement_data:
+    # Nested compatibility first: an explicit rejection must win even if a
+    # flat reference is also present (never call a rejected bet "submitted").
+    placement_data = ao_result.get("PlacementData")
+    records = placement_data if isinstance(placement_data, list) else (
+        [placement_data] if placement_data else []
+    )
+    for pd in records:
+        if not isinstance(pd, dict):
+            continue
         if pd.get("Rejected") is True:
             return False
         if pd.get("PlacedSuccessfully") is True and pd.get("ReturnCode", -1) == 0:
             return True
 
-    return False
+    # Canonical flat shape: a returned BetPlacementReference means the request
+    # was submitted, even without a PlacementData success record.
+    flat_ref = str(ao_result.get("BetPlacementReference") or "").strip()
+    return bool(flat_ref)
 
 
 def _bet_row_acceptance(bet: Dict[str, Any], *, in_running: bool) -> PlacementOutcome:
@@ -543,8 +620,13 @@ def wait_for_bet_acceptance(
     deadline = time.monotonic() + max_wait
     interval = max(1.0, float(poll_interval_seconds))
 
+    # A concurrent poll must not hold this caller hostage past its deadline:
+    # waiting for the lock used to be unbounded regardless of max_wait_seconds.
     while not _acquire_reference_poll(ref):
-        time.sleep(0.1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return "timeout", None
+        time.sleep(min(0.1, remaining))
     try:
         running_rows: Optional[list] = None
         rescans_left = 1

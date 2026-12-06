@@ -1,3 +1,4 @@
+import copy
 """§3.4 F34/F35 — false failure messages and silent bet loss.
 
 The plan's change list:
@@ -80,7 +81,7 @@ class _ManualPatch:
 
 
 def _cfg(**overrides) -> Dict[str, Any]:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg.update(overrides)
     return cfg
 
@@ -146,7 +147,7 @@ class LadderRun:
         async def fake_log(message: str) -> None:
             self.sink.append(str(message))
 
-        async def fake_refresh(client_api, bet_info, cfg) -> bool:
+        async def fake_refresh(client_api, bet_info, cfg, **_kwargs) -> bool:
             try:
                 return next(self._refresh_iter)
             except StopIteration:
@@ -209,6 +210,14 @@ class LadderRun:
             "_last_attempt_already_placed",
             guard_result if callable(guard_result) else (lambda c, r: guard_result),
         )
+
+        async def fake_attempt_guard(client_api, resolved_bet, cfg):
+            # These tests exercise the tolerance/acceptance ladder, not the
+            # duplicate guard. Keep it positively CLEAR so the ladder runs;
+            # guard-specific tests stub this seam explicitly.
+            return GuardResult.CLEAR
+
+        patch.setattr(tb, "_guard_placement_attempt", fake_attempt_guard)
 
         self.client = object()
 

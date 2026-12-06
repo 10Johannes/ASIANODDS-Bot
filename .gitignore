@@ -58,3 +58,7 @@ debug_*.py
 diag_*.py
 regression.py
 test_get_non_running_bets.py
+
+# T-CI-07: session/progress transcripts are local working notes, not source.
+# One revision tracked a 15.6 MB export that made every clone and diff noisy.
+project-progress-check-across-sessions.json

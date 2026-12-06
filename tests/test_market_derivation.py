@@ -16,6 +16,7 @@ an unknown market. A non-zero M14 means a format drifted and the bot used to mak
 handicap bets on it.
 """
 from __future__ import annotations
+import copy
 
 import sys
 from pathlib import Path
@@ -149,7 +150,7 @@ def test_corpus_tips_all_derive_to_a_known_game_type():
     from telegram_bot.config import DEFAULT_CONFIG
     from telegram_bot.parser import parse_bet_message
 
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["tipster_settings"] = {}
     cfg["api_sport_ids"] = {}
 

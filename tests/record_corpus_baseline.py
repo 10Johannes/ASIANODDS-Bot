@@ -24,6 +24,7 @@ still match -- so a message cannot be edited on disk without the spec, or the
 spec without the files.
 """
 from __future__ import annotations
+import copy
 
 import argparse
 import csv
@@ -46,7 +47,7 @@ MESSAGES_DIR = CORPUS_DIR / "messages"
 
 
 def _config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     # Mirror tests/test_parser.py: an empty tipster map and no runtime sport-id
     # overrides, so the parser resolves sportId from its built-in table and the
     # corpus does not depend on the operator's live config.json.

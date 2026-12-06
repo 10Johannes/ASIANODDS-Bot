@@ -1,0 +1,5 @@
+# Corpus messages are compared byte-for-byte against corpus_spec.py constants.
+# Force LF in the working tree on all platforms; otherwise core.autocrlf=true
+# on Windows silently converts them to CRLF and the byte-level regression test
+# fails even though the committed blobs are correct.
+tests/corpus/messages/*.txt text eol=lf
