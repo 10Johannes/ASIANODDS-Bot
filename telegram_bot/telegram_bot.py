@@ -1376,6 +1376,16 @@ async def _catch_up_skip_reason(
     """
     if _match_date_is_in_the_past(bet_info.get("match_date"), cfg):
         return f"match date {bet_info.get('match_date')} is in the past"
+    # A same-day tip can still be past its kickoff. Catch-up must not replay it:
+    # the prematch line is gone once the match starts, and placing a live bet on
+    # a prematch tip is never intended.
+    kickoff_ts = bet_info.get("kickoff_ts")
+    if kickoff_ts is not None:
+        try:
+            if float(kickoff_ts) <= time.time():
+                return "kickoff time has already passed"
+        except (TypeError, ValueError, OverflowError):
+            pass
     if bet_signature and has_bet_signature(bet_signature):
         return "this bet is already recorded"
     if client_api is not None:
@@ -1391,6 +1401,13 @@ async def _catch_up_skip_reason(
 async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_api: AsianOddsClient, chat: Optional[str] = None, message_id: Optional[int] = None, client: Optional[TelegramClient] = None, forwarder_channels: Optional[Union[str, Iterable[str]]] = None, is_outgoing: Optional[bool] = None, catch_up: bool = False, message_date: Optional[datetime] = None) -> None:
     # Reload config from disk on each message so changes take effect without restart
     cfg = load_config()
+
+    # Catch-up replays history. Even if the operator allows live betting for the
+    # live handler, a caught-up prematch tip must never become a live bet.
+    if catch_up:
+        cfg = dict(cfg)
+        cfg["allow_live"] = False
+        cfg["allow_live_qualifying"] = False
 
     # Resolve the current chat display name once (used for default stake overrides + forwarding header).
     channel_display_name = await _resolve_channel_display_name(client, chat)
@@ -2191,6 +2208,23 @@ _FINAL_PLACEMENT_OUTCOMES = frozenset(
     }
 )
 
+# Outcomes that definitively prove nothing was placed. The ingress markers that
+# enqueue_bet_placement() writes before placement must be removed for these, or
+# the tip is silently lost despite a bet_skip marker. Ambiguous outcomes
+# (UNKNOWN_TIMEOUT / SKIPPED_GUARD) deliberately stay marked: they may already be
+# on the book, and the policy forbids auto-retaking them.
+_REPLAYABLE_SKIP_OUTCOMES = frozenset(
+    {
+        PlacementOutcomeReason.SKIPPED_TOLERANCE,
+        PlacementOutcomeReason.SKIPPED_NO_LINE,
+        PlacementOutcomeReason.SKIPPED_BALANCE,
+        PlacementOutcomeReason.SKIPPED_BALANCE_UNKNOWN,
+        PlacementOutcomeReason.SKIPPED_BOOKIE_LIMITS,
+        PlacementOutcomeReason.FAILED_TRANSIENT,
+        PlacementOutcomeReason.SYNTHETIC_DRY_RUN,
+    }
+)
+
 
 def _placement_outcome_message(
     reason: PlacementOutcomeReason,
@@ -2252,11 +2286,13 @@ def _finalize_placement_outcome(
     """Persist a terminal placement outcome (plan section 3.4).
 
     FINAL outcomes (placed / bookmaker-rejected) also write the ``bet_done`` /
-    ``bet_sig`` markers so the tip is never re-driven. Every other outcome is
-    written as skipped (replayable), fixing F35: skipped tips were being marked
-    processed and permanently lost.
+    ``bet_sig`` markers so the tip is never re-driven. Definitive non-final
+    outcomes remove the ingress markers written by ``enqueue_bet_placement`` so
+    the tip is genuinely replayable. Ambiguous outcomes stay marked: the bet may
+    already be on the book, and auto-retaking it is forbidden.
     """
     final = outcome in _FINAL_PLACEMENT_OUTCOMES
+    replayable = outcome in _REPLAYABLE_SKIP_OUTCOMES
     try:
         record_placement_outcome(
             chat,
@@ -2270,6 +2306,8 @@ def _finalize_placement_outcome(
         pass
     if final:
         _mark_bet_processed(resolved, chat, message_id)
+    elif replayable:
+        _unmark_bet_processed(resolved, chat, message_id)
     # F3 (plan section 5.4): a terminal outcome closes the in-flight window --
     # PLACED/REJECTED_ALL_LEVELS (done) and every SKIPPED_* / failure (attempt
     # concluded) alike. Whatever the verdict, there is no longer anything for
@@ -2840,6 +2878,41 @@ def _store_placement_reference(resolved: Dict[str, Any], result: Optional[Dict[s
         )
 
 
+# A bookmaker "Rejected" can be provisional: the first ticket may still be
+# accepted while the bot is preparing a retry. The observed double-bet flipped
+# from Rejected to Running in about 7 seconds, so a 5s check was too short. This
+# cool-down is how long the guard waits before trusting the rejection. Tests set
+# it to 0.
+REJECTION_RECHECK_SECONDS = 30.0
+
+
+def _reference_status(client_api: AsianOddsClient, reference: str) -> str:
+    """Classify one GetBetByReference result for the retry guard.
+
+    ``missing`` and ``in_transit`` are deliberately distinct from ``rejected``:
+    a reference we cannot see is not evidence that no bet exists.
+    """
+    lookup = getattr(client_api, "get_bet_by_reference_result", None)
+    try:
+        if lookup is not None:
+            code, row = lookup(reference)
+        else:
+            row = client_api.get_bet_by_reference_optional(reference)
+            code = 0 if row is not None else -1
+    except Exception:
+        return "unknown"
+    if code == -200:
+        return "in_transit"
+    if code != 0:
+        return "unknown"
+    if not row:
+        return "missing"
+    status = str(row.get("Status") or "").strip().lower()
+    if status in ("rejected", "cancelled", "void", "deleted"):
+        return "rejected"
+    return "active"
+
+
 def _last_attempt_already_placed(client_api: AsianOddsClient, resolved: Dict[str, Any]) -> GuardResult:
     """
     Whether the most recent PlaceBet attempt actually landed (running/pending/accepted).
@@ -2849,6 +2922,12 @@ def _last_attempt_already_placed(client_api: AsianOddsClient, resolved: Dict[str
     placed, CLEAR when confirmed absent, UNKNOWN when the lookup failed or the bet
     is still in transit (``Code -200``) -- the last case must NOT be read as "not
     placed" (F40).
+
+    A single ``Rejected`` or ``missing`` result is not proof that no bet exists:
+    both are re-checked after ``REJECTION_RECHECK_SECONDS``. If either flips to
+    Running/Pending, the retry is blocked as a duplicate; if the re-check cannot
+    be completed, the result is UNKNOWN (fail closed). Only a rejection/missing
+    state that persists on the second look permits a retry.
     """
     ref = resolved.get("_last_placement_reference")
     if not ref:
@@ -2858,29 +2937,28 @@ def _last_attempt_already_placed(client_api: AsianOddsClient, resolved: Dict[str
         # path where an attempt definitely happened) handles the missing
         # reference itself and maps it to UNKNOWN (F40).
         return GuardResult.CLEAR
-    lookup = getattr(client_api, "get_bet_by_reference_result", None)
-    try:
-        if lookup is not None:
-            code, row = lookup(ref)
-        else:
-            # Older/duck-typed client without the code-aware method: a missing row
-            # is indistinguishable from a failed lookup, so report UNKNOWN.
-            row = client_api.get_bet_by_reference_optional(ref)
-            code = 0 if row is not None else -1
-    except Exception:
+
+    status = _reference_status(client_api, ref)
+    if status in ("in_transit", "unknown"):
         return GuardResult.UNKNOWN
-    if code == -200:
-        # Still in transit: ambiguous by definition.
-        return GuardResult.UNKNOWN
-    if code != 0:
-        # Auth/rate-limit/server failure. Not "not placed".
-        return GuardResult.UNKNOWN
-    if not row:
+    if status == "active":
+        return GuardResult.DUPLICATE
+
+    # Both "missing" and "rejected" can change seconds later: a just-submitted
+    # ticket may not be listed yet, and a rejected row can still be accepted.
+    # Require the state to persist across the cool-down before permitting a
+    # retry. A flip to active is a duplicate; an inconsistent lookup fails
+    # closed.
+    if REJECTION_RECHECK_SECONDS > 0:
+        time.sleep(REJECTION_RECHECK_SECONDS)
+    recheck = _reference_status(client_api, ref)
+    if recheck == "active":
+        return GuardResult.DUPLICATE
+    if recheck == "rejected":
         return GuardResult.CLEAR
-    status = str(row.get("Status") or "").strip().lower()
-    if status in ("rejected", "cancelled", "void", "deleted"):
+    if recheck == "missing" and status == "missing":
         return GuardResult.CLEAR
-    return GuardResult.DUPLICATE
+    return GuardResult.UNKNOWN
 
 
 def _bet_already_placed(client_api: AsianOddsClient, resolved: Dict[str, Any]) -> GuardResult:
@@ -3435,6 +3513,43 @@ async def _log_stake_raise(resolved: Dict[str, Any]) -> None:
     )
 
 
+def _placement_result_is_definitive_rejection(
+    result: Optional[Dict[str, Any]],
+) -> bool:
+    """True only when the response clearly refused the bet without a ticket.
+
+    An empty or zero-code response with no explicit failure marker is ambiguous:
+    the request may have reached the book even though the client could not read
+    a reference. Only an explicit refusal permits a re-send.
+    """
+    if not isinstance(result, dict):
+        return False
+    code = result.get("Code")
+    try:
+        if code is not None and int(code) < 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    ao_result = result.get("Result")
+    if not isinstance(ao_result, dict):
+        return False
+    placement_data = ao_result.get("PlacementData")
+    records = placement_data if isinstance(placement_data, list) else (
+        [placement_data] if placement_data else []
+    )
+    for pd in records:
+        if not isinstance(pd, dict):
+            continue
+        if pd.get("Rejected") is True:
+            return True
+        if pd.get("PlacedSuccessfully") is False:
+            return True
+        return_code = pd.get("ReturnCode")
+        if return_code is not None and return_code != 0:
+            return True
+    return False
+
+
 async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str, Any], cfg: Dict[str, Any], chat: Optional[str], message_id: Optional[int], original_message: Optional[str] = None) -> None:
     """Place bet immediately after successful resolution and odds enrichment"""
 
@@ -3630,6 +3745,8 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
         # Place bet and check if it was successful
         result = None
         first_reason: Optional[str] = None
+        ambiguous_submit = False
+        definitive_rejection_result: Optional[Dict[str, Any]] = None
         try:
             result = await asyncio.to_thread(place_bet, client_api, resolved)
             _store_placement_reference(resolved, result)
@@ -3649,12 +3766,47 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
                 except Exception as dup_exc:
                     first_reason = _extract_failure_reason(exc=dup_exc)
                     result = None
+                    # The fresh id may also have reached the book.
+                    ambiguous_submit = True
+            else:
+                # Any non-duplicate-id exception is ambiguous. A timeout is the
+                # obvious case, but a generic API error can also happen after the
+                # book accepted the request.
+                ambiguous_submit = True
+
+        if ambiguous_submit:
+            await log_message(
+                "Placement outcome unknown after an ambiguous failure; not "
+                "re-sending. Check GetBets before any retry."
+            )
+            _finalize_placement_outcome(
+                resolved,
+                chat,
+                message_id,
+                PlacementOutcomeReason.UNKNOWN_TIMEOUT,
+                detail=first_reason or "ambiguous transport error",
+            )
+            return
 
         # If initial placement fails or returns an unsuccessful payload, do short quick retries first.
         if result is None or not is_bet_submitted_ao(result):
+            if not _placement_result_is_definitive_rejection(result):
+                await log_message(
+                    "Placement response was not a definitive rejection; not "
+                    "re-sending (the book may already have the ticket)."
+                )
+                _finalize_placement_outcome(
+                    resolved,
+                    chat,
+                    message_id,
+                    PlacementOutcomeReason.UNKNOWN_TIMEOUT,
+                    detail=first_reason or "non-definitive placement response",
+                )
+                return
             if result is not None:
+                definitive_rejection_result = result
                 first_reason = _extract_failure_reason(result=result)
-            
+
             for _ in range(quick_place_attempts):
                 if quick_place_delay_seconds > 0:
                     await asyncio.sleep(quick_place_delay_seconds)
@@ -3685,20 +3837,60 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
                     _store_placement_reference(resolved, result)
                     if is_bet_submitted_ao(result):
                         break
+                    if not _placement_result_is_definitive_rejection(result):
+                        await log_message(
+                            "Quick retry response was not a definitive "
+                            "rejection; not re-sending."
+                        )
+                        _finalize_placement_outcome(
+                            resolved,
+                            chat,
+                            message_id,
+                            PlacementOutcomeReason.UNKNOWN_TIMEOUT,
+                            detail=_extract_failure_reason(result=result),
+                        )
+                        return
+                    definitive_rejection_result = result
                     first_reason = _extract_failure_reason(result=result)
                     result = None
                 except Exception as quick_exc:
+                    # A quick-retry exception is ambiguous too: the fresh id may
+                    # have reached the book.
                     first_reason = _extract_failure_reason(exc=quick_exc)
                     result = None
+                    await log_message(
+                        "Placement outcome unknown after an ambiguous failure "
+                        "during quick retry; not re-sending."
+                    )
+                    _finalize_placement_outcome(
+                        resolved,
+                        chat,
+                        message_id,
+                        PlacementOutcomeReason.UNKNOWN_TIMEOUT,
+                        detail=first_reason,
+                    )
+                    return
 
         if result is None or not is_bet_submitted_ao(result):
+            if definitive_rejection_result is not None:
+                _finalize_placement_outcome(
+                    resolved,
+                    chat,
+                    message_id,
+                    PlacementOutcomeReason.REJECTED_ALL_LEVELS,
+                    detail=first_reason or "definitive rejection",
+                )
+                return
             # Start minute-based retry if configured (prevent recursive retry chains)
             if attempts_left_place > 0 and not resolved.get("_is_placement_retry"):
                 spawn_background(_retry_bet_placement(client_api, resolved, cfg, chat, message_id, original_message, first_reason))
             else:
-                await log_message(_format_failed_bet_message(resolved, reason=first_reason or "Bet placement failed"))
-                _schedule_reaction(
-                    chat, message_id, REACTION_SKIPPED, bet_info=resolved
+                _finalize_placement_outcome(
+                    resolved,
+                    chat,
+                    message_id,
+                    PlacementOutcomeReason.FAILED_TRANSIENT,
+                    detail=first_reason or "Bet placement failed",
                 )
             return
 

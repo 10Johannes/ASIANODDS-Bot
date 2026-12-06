@@ -606,10 +606,13 @@ def _collect_matching_games_for_bet(
     for match in sport_data.get("MatchGames", []):
         home_raw = match.get("HomeTeam", {}).get("Name", "")
         away_raw = match.get("AwayTeam", {}).get("Name", "")
+        # Check the RAW names: _name_for_matching() strips the derivative suffix,
+        # which would hide " - No. of Bookings" from the filter and let a side
+        # market masquerade as the main fixture.
+        if _is_derivative_market_event(home_raw, away_raw):
+            continue
         home_name = _name_for_matching(home_raw)
         away_name = _name_for_matching(away_raw)
-        if _is_derivative_market_event(home_name, away_name):
-            continue
         if preferred_unit in ("sets", "games"):
             if not _feed_entry_has_unit(home_raw, away_raw, preferred_unit):
                 continue
@@ -928,10 +931,12 @@ def _candidate_filter(
     for match in matches:
         home_raw = match.get("HomeTeam", {}).get("Name", "")
         away_raw = match.get("AwayTeam", {}).get("Name", "")
+        # Check the RAW names: _strip_api_team_name() removes " - No. of ...",
+        # so testing the stripped names makes this filter unreachable.
+        if _is_derivative_market_event(home_raw, away_raw):
+            continue
         home_name = _strip_api_team_name(home_raw)
         away_name = _strip_api_team_name(away_raw)
-        if _is_derivative_market_event(home_name, away_name):
-            continue
 
         # Tennis: a requested (Sets)/(Games) unit is never relaxed, including in
         # the league-mismatch fallback (apply_unit_filter=False).
@@ -1121,10 +1126,12 @@ async def resolve_event_and_line(
         for match in feed_mirror.query_matches(sport_id, mkt_type):
             home_raw = match.get("HomeTeam", {}).get("Name", "")
             away_raw = match.get("AwayTeam", {}).get("Name", "")
+            # Same order requirement as the candidate filter below: a stripped
+            # name no longer contains the derivative marker.
+            if _is_derivative_market_event(home_raw, away_raw):
+                continue
             home_name = _strip_api_team_name(home_raw)
             away_name = _strip_api_team_name(away_raw)
-            if _is_derivative_market_event(home_name, away_name):
-                continue
             if preferred_unit in ("sets", "games") and not _feed_entry_has_unit(
                 home_raw, away_raw, preferred_unit
             ):
@@ -1611,9 +1618,12 @@ async def resolve_event_and_line(
             )
             bet_info.pop("_no_retry", None)
         
-        # Store odds info
+        # Store odds info. Keep the raw feed string separately: the payload
+        # builder needs it to detect a GetPlacementInfo quote that lags the
+        # bookmaker's current price (the book rejects a stale price outright).
         bet_info["api_odds"] = api_odds
         bet_info["bookie_odds"] = bookie_odds_str
+        bet_info["feed_bookie_odds"] = bookie_odds_str
         bet_info["preferred_bookie"] = preferred_bookie
         
         if best_game_for_id:

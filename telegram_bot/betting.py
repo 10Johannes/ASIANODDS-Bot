@@ -69,6 +69,36 @@ def _get_odds_index(odds_name: str, game_type: str) -> int:
     return 0
 
 
+def _feed_bookie_prices(
+    raw_bookie_odds: Any, game_type: str, odds_name: str
+) -> Dict[str, float]:
+    """Parse a raw feed ``BookieOdds`` string into ``{bookie: price}``.
+
+    The feed format is ``"PIN=1.90,2.10;SBT=1.92,2.08;BEST=..."``. Only the
+    selected outcome's slot is returned. An unparseable section is skipped.
+    """
+    raw = str(raw_bookie_odds or "").strip()
+    if not raw or "=" not in raw:
+        return {}
+    odds_index = _get_odds_index(odds_name, game_type)
+    prices: Dict[str, float] = {}
+    for section in raw.split(";"):
+        section = section.strip()
+        if "=" not in section or section.upper().startswith("BEST"):
+            continue
+        bookie_name, values_str = section.split("=", 1)
+        values = values_str.split(",")
+        if odds_index >= len(values):
+            continue
+        try:
+            price = float(values[odds_index].strip())
+        except (TypeError, ValueError):
+            continue
+        if price > 0:
+            prices[bookie_name.strip()] = price
+    return prices
+
+
 # ---------------------------------------------------------------------------
 # F36 -- one market-type -> game-type mapping, with no default
 # ---------------------------------------------------------------------------
@@ -272,12 +302,39 @@ def build_place_bet_payload(bet_info: Dict[str, Any]) -> Dict[str, Any]:
     placement_data = bet_info.get("placement_data", [])
     odds_from_placement = False
     if placement_data:
-        odds_parts = []
+        # GetPlacementInfo can lag the bookmaker's current feed price. Sending
+        # the stale quote gets the bet rejected with a generic "not accepted by
+        # book" (the book requires the exact current price). Prefer the feed
+        # price when the two disagree; the legal odds formats are decimal-only,
+        # so the raw feed value is directly comparable.
+        feed_prices = _feed_bookie_prices(
+            bet_info.get("feed_bookie_odds"), game_type, odds_name
+        )
+        priced: list[tuple[str, float]] = []
         for pd in placement_data:
             bookie = pd.get("Bookie", "")
             price = placement_entry_price(pd)
-            if bookie and price and not pd.get("Rejected"):
-                odds_parts.append(f"{bookie}:{format_bookie_price_for_api(price)}")
+            if not bookie or not price or pd.get("Rejected"):
+                continue
+            feed_price = feed_prices.get(bookie)
+            if feed_price is not None and abs(feed_price - price) > 0.0001:
+                logger.warning(
+                    "Price mismatch for %s: GetPlacementInfo=%s feed=%s; "
+                    "using the feed price",
+                    bookie,
+                    price,
+                    feed_price,
+                )
+                price = feed_price
+            priced.append((bookie, price))
+        # The API selects the best price in the payload, and _parse_selected_odds
+        # reads the first pair. Put the best decimal price first so the
+        # pre-placement tolerance check evaluates the price that will be taken.
+        priced.sort(key=lambda item: item[1], reverse=True)
+        odds_parts = [
+            f"{bookie}:{format_bookie_price_for_api(price)}"
+            for bookie, price in priced
+        ]
         bookie_odds = ",".join(odds_parts)
         odds_from_placement = bool(bookie_odds)
     
@@ -506,7 +563,19 @@ def is_bet_submitted_ao(result: Optional[Dict[str, Any]]) -> bool:
             continue
         if pd.get("Rejected") is True:
             return False
-        if pd.get("PlacedSuccessfully") is True and pd.get("ReturnCode", -1) == 0:
+        # Explicit failure markers still win: a reference can be present on a
+        # rejected record.
+        if pd.get("PlacedSuccessfully") is False:
+            return False
+        return_code = pd.get("ReturnCode")
+        if return_code is not None and return_code != 0:
+            return False
+        if pd.get("PlacedSuccessfully") is True:
+            return True
+        # A per-bookie reference also proves the request reached the book. This
+        # matters when the response omits PlacedSuccessfully/ReturnCode: treating
+        # that as "not submitted" is what makes the caller re-send a live bet.
+        if str(pd.get("BetPlacementReference") or "").strip():
             return True
 
     # Canonical flat shape: a returned BetPlacementReference means the request

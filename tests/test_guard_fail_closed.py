@@ -48,6 +48,12 @@ from telegram_bot.validation import (  # noqa: E402
 )
 
 
+@pytest.fixture(autouse=True)
+def _fast_rejection_recheck(monkeypatch):
+    """The stable-rejection re-check is exercised without a real 5s sleep."""
+    monkeypatch.setattr(tb, "REJECTION_RECHECK_SECONDS", 0.0)
+
+
 # ---------------------------------------------------------------------------
 # Fakes
 # ---------------------------------------------------------------------------
@@ -238,6 +244,54 @@ class TestLastAttemptGuardTriState:
     def test_rejected_reference_is_clear(self):
         ref = _RefClient((0, {"Status": "Rejected"}))
         assert tb._last_attempt_already_placed(ref, _resolved_with_ref()) is GuardResult.CLEAR
+
+    def test_provisional_rejection_that_flips_to_running_is_duplicate(self):
+        """A rejection can become an acceptance while the retry is prepared.
+
+        This is the Sturm double-bet shape: first lookup Rejected, second
+        Running. The retry must be blocked.
+        """
+
+        class Flip:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_bet_by_reference_result(self, reference: str):
+                self.calls += 1
+                status = "Rejected" if self.calls == 1 else "Running"
+                return 0, {"Status": status}
+
+        assert tb._last_attempt_already_placed(Flip(), _resolved_with_ref()) is GuardResult.DUPLICATE
+
+    def test_rejection_that_disappears_on_recheck_is_unknown(self):
+        """A second lookup that finds nothing cannot prove the bet is absent."""
+
+        class Vanish:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_bet_by_reference_result(self, reference: str):
+                self.calls += 1
+                if self.calls == 1:
+                    return 0, {"Status": "Rejected"}
+                return 0, None
+
+        assert tb._last_attempt_already_placed(Vanish(), _resolved_with_ref()) is GuardResult.UNKNOWN
+
+    def test_missing_reference_that_appears_on_recheck_is_duplicate(self):
+        """A just-submitted ticket can be absent from the list for a few seconds."""
+
+        class Appear:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_bet_by_reference_result(self, reference: str):
+                self.calls += 1
+                if self.calls == 1:
+                    return 0, None
+                return 0, {"Status": "Running"}
+
+        assert tb._last_attempt_already_placed(Appear(), _resolved_with_ref()) is GuardResult.DUPLICATE
 
     def test_code_zero_no_bet_is_clear(self):
         assert tb._last_attempt_already_placed(_RefClient((0, None)), _resolved_with_ref()) is GuardResult.CLEAR

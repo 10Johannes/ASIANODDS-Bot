@@ -94,6 +94,22 @@ class TestIsBetSubmittedAo:
     def test_nested_success_is_submitted(self):
         assert is_bet_submitted_ao(_nested()) is True
 
+    def test_nested_reference_without_success_flags_is_submitted(self):
+        """A reference proves the request reached the book.
+
+        If this is read as "not submitted", the caller re-sends a live bet and
+        the first ticket is accepted seconds later -- a guaranteed duplicate.
+        """
+        result = {
+            "Code": 0,
+            "Result": {
+                "PlacementData": [
+                    {"BetPlacementReference": "REF-X"},
+                ]
+            },
+        }
+        assert is_bet_submitted_ao(result) is True
+
     def test_explicit_rejection_is_not_submitted(self):
         assert is_bet_submitted_ao(_nested(placed=False)) is False
 

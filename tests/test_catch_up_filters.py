@@ -19,6 +19,7 @@ import asyncio
 import copy
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -101,6 +102,17 @@ class TestCatchUpSkipReason:
     def test_today_and_future_matches_are_kept(self) -> None:
         assert _skip_reason(_bet(TODAY), client_api=None) is None
         assert _skip_reason(_bet(FUTURE), client_api=None) is None
+
+    def test_past_kickoff_today_is_skipped(self) -> None:
+        bet = _bet(TODAY)
+        bet["kickoff_ts"] = time.time() - 60
+        reason = _skip_reason(bet, client_api=None)
+        assert reason is not None and "kickoff" in reason
+
+    def test_future_kickoff_today_is_kept(self) -> None:
+        bet = _bet(TODAY)
+        bet["kickoff_ts"] = time.time() + 3600
+        assert _skip_reason(bet, client_api=None) is None
 
     def test_recorded_bet_signature_is_skipped(self, monkeypatch) -> None:
         monkeypatch.setattr(tb, "has_bet_signature", lambda sig: True)

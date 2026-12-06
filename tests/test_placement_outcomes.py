@@ -487,6 +487,119 @@ class TestImmediateBalance:
         assert state_mod.has_bet_skipped(CHAT, MSG_ID) is None
 
 
+class TestImmediateAmbiguousSubmit:
+    def test_transport_timeout_is_unknown_and_not_retried(self, monkeypatch):
+        """A timeout after PlaceBet may still have created a ticket.
+
+        The old quick-retry path re-sent after 5s and produced two Running
+        tickets under one reference. The ambiguous outcome must stop here.
+        """
+        run = ImmediateRun(monkeypatch, credit=1000.0)
+
+        def raise_timeout(client, bet_info):
+            run.place_calls.append(dict(bet_info))
+            raise TimeoutError("read timed out")
+
+        monkeypatch.setattr(tb, "place_bet", raise_timeout)
+        run.run(
+            _resolved(stake=5.0),
+            _cfg(quick_place_retry_attempts=1, quick_place_retry_delay_seconds=0.0),
+        )
+
+        assert len(run.place_calls) == 1
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "unknown_timeout"
+
+    def test_empty_response_is_unknown_and_not_retried(self, monkeypatch):
+        """An empty/zero-code response is not proof that nothing was sent."""
+        run = ImmediateRun(monkeypatch, credit=1000.0)
+
+        def fake_place(client, bet_info):
+            run.place_calls.append(dict(bet_info))
+            return {"Code": 0, "Result": {}}
+
+        monkeypatch.setattr(tb, "place_bet", fake_place)
+        run.run(
+            _resolved(stake=5.0),
+            _cfg(quick_place_retry_attempts=1, quick_place_retry_delay_seconds=0.0),
+        )
+
+        assert len(run.place_calls) == 1
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "unknown_timeout"
+
+
+class TestDefinitiveRejection:
+    def test_empty_zero_code_is_not_definitive(self):
+        assert tb._placement_result_is_definitive_rejection(
+            {"Code": 0, "Result": {}}
+        ) is False
+
+    def test_negative_code_is_definitive(self):
+        assert tb._placement_result_is_definitive_rejection(
+            {"Code": -1, "Result": {"PlacementData": None}}
+        ) is True
+
+    def test_explicit_rejected_flag_is_definitive(self):
+        assert tb._placement_result_is_definitive_rejection(
+            {"Code": 0, "Result": {"PlacementData": [{"Rejected": True}]}}
+        ) is True
+
+    def test_explicit_failed_flag_is_definitive(self):
+        assert tb._placement_result_is_definitive_rejection(
+            {"Code": 0, "Result": {"PlacementData": [{"PlacedSuccessfully": False}]}}
+        ) is True
+
+    def test_nonzero_return_code_is_definitive(self):
+        assert tb._placement_result_is_definitive_rejection(
+            {
+                "Code": 0,
+                "Result": {
+                    "PlacementData": [
+                        {"PlacedSuccessfully": True, "ReturnCode": -1}
+                    ]
+                },
+            }
+        ) is True
+
+
+class TestDefinitiveSkipState:
+    def test_definitive_skip_unmarks_ingress_markers(self):
+        resolved = _resolved(bet_signature="sig-skip")
+        state_mod.mark_bet_for_message(CHAT, MSG_ID)
+        state_mod.mark_bet_signature("sig-skip")
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is True
+
+        tb._finalize_placement_outcome(
+            resolved,
+            CHAT,
+            MSG_ID,
+            PlacementOutcomeReason.SKIPPED_TOLERANCE,
+            detail="api odds below tolerance",
+        )
+
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is False
+        assert state_mod.has_bet_signature("sig-skip") is False
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+
+    def test_ambiguous_timeout_keeps_ingress_markers(self):
+        resolved = _resolved(bet_signature="sig-timeout")
+        state_mod.mark_bet_for_message(CHAT, MSG_ID)
+        state_mod.mark_bet_signature("sig-timeout")
+
+        tb._finalize_placement_outcome(
+            resolved,
+            CHAT,
+            MSG_ID,
+            PlacementOutcomeReason.UNKNOWN_TIMEOUT,
+            detail="ambiguous outcome",
+        )
+
+        assert state_mod.has_bet_for_message(CHAT, MSG_ID) is True
+        assert state_mod.has_bet_signature("sig-timeout") is True
+        assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
+
+
 # ---------------------------------------------------------------------------
 # M18 metric — false "sent to the bookmaker" claims under fault injection
 # ---------------------------------------------------------------------------
