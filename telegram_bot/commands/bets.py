@@ -4,11 +4,13 @@ Extracted verbatim.
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict
 
-import json
 
-async def handle_bets_command(event: Any, cfg: Dict[str, Any]) -> None:
+async def handle_bets_command(
+    event: Any, cfg: Dict[str, Any], client_api: Any
+) -> None:
     try:
         running_data = await asyncio.to_thread(client_api.get_running_bets)
         running_bets = client_api.parse_running_bets(running_data)

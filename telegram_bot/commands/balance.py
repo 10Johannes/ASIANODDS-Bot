@@ -4,11 +4,15 @@ Extracted verbatim.
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict
 
-import json
+from ..api import parse_account_summary_fields
 
-async def handle_balance_command(event: Any, cfg: Dict[str, Any]) -> None:
+
+async def handle_balance_command(
+    event: Any, cfg: Dict[str, Any], client_api: Any
+) -> None:
     try:
         data = await asyncio.to_thread(client_api.get_account_summary)
         summary = parse_account_summary_fields(data.get("Result", {}))
