@@ -404,6 +404,49 @@ def unmark_bet_signature(signature: str) -> None:
     _update(lambda s: s.pop(key, None), durable=_called_from_money_path())
 
 
+def add_bet_message(signature: str, chat: Optional[str], message_id: Optional[int]) -> None:
+    """Remember every tip message that refers to one bet signature.
+
+    A tipster can post the same selection twice. When the bet is finally placed,
+    all of those messages must show 👍, not just the one that triggered the
+    placement. Bounded to the most recent 20 IDs.
+    """
+    if _writes_suppressed() or not signature or chat is None or message_id is None:
+        return
+    key = f"bet_msgs:{signature}"
+
+    def _mutate(state: Dict[str, Any]) -> None:
+        ids: list[int] = []
+        for value in state.get(key) or []:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        mid = int(message_id)
+        if mid not in ids:
+            ids.append(mid)
+        state[key] = ids[-20:]
+
+    try:
+        _update(_mutate)
+    except Exception:
+        logger.warning("state: could not record bet message index", exc_info=True)
+
+
+def get_bet_messages(signature: str) -> list[int]:
+    if not signature:
+        return []
+    with _STATE_LOCK:
+        values = _ensure_loaded().get(f"bet_msgs:{signature}", [])
+    out: list[int] = []
+    for value in values or []:
+        try:
+            out.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 # --- Placement outcome tracking (plan section 3.4, F34/F35) ------------------
 #
 # A tip reaches one of several terminal states on the money path. "Placed" and

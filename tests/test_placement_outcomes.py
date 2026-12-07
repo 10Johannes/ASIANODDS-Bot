@@ -600,6 +600,33 @@ class TestDefinitiveSkipState:
         assert state_mod.has_bet_skipped(CHAT, MSG_ID) is not None
 
 
+class TestRelatedBetMessages:
+    def test_all_known_messages_get_the_placed_reaction(self, monkeypatch):
+        sig = "sig-related"
+        state_mod.add_bet_message(sig, CHAT, 101)
+        state_mod.add_bet_message(sig, CHAT, 102)
+
+        reactions = []
+
+        def fake_reaction(chat, mid, emoji, **_kwargs):
+            reactions.append((int(mid), emoji))
+
+        monkeypatch.setattr(tb, "_schedule_reaction", fake_reaction)
+        monkeypatch.setattr(tb, "_TELEGRAM_CLIENT", None)
+
+        resolved = {"bet_signature": sig, "match_date": "2026-12-07"}
+        asyncio.run(
+            tb._update_bet_messages_for_signature(
+                CHAT, 99, resolved, tb.REACTION_PLACED
+            )
+        )
+
+        # The triggering message is skipped (the caller already reacted to it).
+        assert reactions == [(101, tb.REACTION_PLACED), (102, tb.REACTION_PLACED)]
+        assert state_mod.has_bet_for_message(CHAT, 101) is True
+        assert state_mod.has_bet_for_message(CHAT, 102) is True
+
+
 # ---------------------------------------------------------------------------
 # M18 metric — false "sent to the bookmaker" claims under fault injection
 # ---------------------------------------------------------------------------

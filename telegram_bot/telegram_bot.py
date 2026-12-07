@@ -668,6 +668,8 @@ from .state import (
     has_bet_signature,
     mark_bet_signature,
     unmark_bet_signature,
+    add_bet_message,
+    get_bet_messages,
     record_placement_outcome,
     suppress_state_writes,
     state_writes_suppressed,
@@ -1398,6 +1400,25 @@ async def _catch_up_skip_reason(
     return None
 
 
+def _bet_signature_for(bet_info: Dict[str, Any]) -> Optional[str]:
+    """Deterministic identity of a selection, used for cross-message dedup/status."""
+    try:
+        return "|".join(
+            [
+                str(bet_info.get("sportId", "")),
+                (bet_info.get("title") or "").strip().lower(),
+                (bet_info.get("home") or "").strip().lower(),
+                (bet_info.get("away") or "").strip().lower(),
+                (bet_info.get("market_type") or "").strip().lower(),
+                (bet_info.get("selection_type") or "").strip().lower(),
+                (bet_info.get("side") or "").strip().upper(),
+                str(round(float(bet_info.get("handicap")) if bet_info.get("handicap") is not None else 0.0, 2)),
+            ]
+        )
+    except Exception:
+        return None
+
+
 async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_api: AsianOddsClient, chat: Optional[str] = None, message_id: Optional[int] = None, client: Optional[TelegramClient] = None, forwarder_channels: Optional[Union[str, Iterable[str]]] = None, is_outgoing: Optional[bool] = None, catch_up: bool = False, message_date: Optional[datetime] = None) -> None:
     # Reload config from disk on each message so changes take effect without restart
     cfg = load_config()
@@ -1516,27 +1537,18 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
             bet_info["source_channel"] = str(chat)
 
         # Build a deterministic signature to avoid duplicates across main and listener channels
-        bet_sig = None
-        forcing_incoming = False
-        forcing_outgoing = False
-        try:
-            sig_parts = [
-                str(bet_info.get("sportId", "")),
-                (bet_info.get("title") or "").strip().lower(),
-                (bet_info.get("home") or "").strip().lower(),
-                (bet_info.get("away") or "").strip().lower(),
-                (bet_info.get("market_type") or "").strip().lower(),
-                (bet_info.get("selection_type") or "").strip().lower(),
-                (bet_info.get("side") or "").strip().upper(),
-                str(round(float(bet_info.get("handicap")) if bet_info.get("handicap") is not None else 0.0, 2)),
-            ]
-            bet_sig = "|".join(sig_parts)
+        bet_sig = _bet_signature_for(bet_info)
+        if bet_sig:
             bet_info["bet_signature"] = bet_sig
-            # If forcing incoming bets and this is incoming, allow processing even if seen
-            forcing_incoming = bool(cfg.get("force_incoming", False)) and not bool(is_outgoing)
-            forcing_outgoing = bool(cfg.get("force_outgoing", False)) and bool(is_outgoing)
-        except Exception:
-            bet_sig = None
+            # Remember every message for this selection so a later placement can
+            # update all of them (duplicate tips share one signature).
+            try:
+                add_bet_message(bet_sig, chat, message_id)
+            except Exception:
+                pass
+        # If forcing incoming bets and this is incoming, allow processing even if seen
+        forcing_incoming = bool(cfg.get("force_incoming", False)) and not bool(is_outgoing)
+        forcing_outgoing = bool(cfg.get("force_outgoing", False)) and bool(is_outgoing)
 
         # Catch-up replays historical messages. Filter those that are no longer
         # actionable (past fixture) or already accounted for (recorded/running
@@ -2167,6 +2179,72 @@ def _placement_outcome_message(
     )
 
 
+async def _update_bet_messages_for_signature(
+    chat: Optional[str],
+    message_id: Optional[int],
+    resolved: Dict[str, Any],
+    emoji: str,
+) -> None:
+    """Set the status reaction on every tip message for this selection.
+
+    A duplicate tip has the same deterministic signature. When a retry finally
+    places the bet, all of those messages must show the success marker, not only
+    the message whose retry succeeded. A bounded channel scan catches duplicates
+    that were posted while the bot was down (and therefore never indexed).
+    """
+    sig = resolved.get("bet_signature")
+    if not sig or chat is None:
+        return
+
+    ids: set[int] = set()
+    try:
+        ids.update(get_bet_messages(sig))
+    except Exception:
+        pass
+    if message_id is not None:
+        try:
+            ids.add(int(message_id))
+        except (TypeError, ValueError):
+            pass
+
+    client = _TELEGRAM_CLIENT
+    if client is not None:
+        try:
+            peer = await client.get_input_entity(chat)
+            cfg = load_config()
+            async for msg in client.iter_messages(peer, limit=30):
+                text = (getattr(msg, "message", None) or "").strip()
+                if not text:
+                    continue
+                tip = parse_bet_message(text, cfg, message_date=getattr(msg, "date", None))
+                if not tip:
+                    continue
+                if resolved.get("match_date") and tip.get("match_date") != resolved.get("match_date"):
+                    continue
+                if _bet_signature_for(tip) == sig:
+                    ids.add(int(msg.id))
+        except Exception:
+            logger.debug("could not scan related tip messages", exc_info=True)
+
+    for mid in sorted(ids):
+        if message_id is not None and mid == int(message_id):
+            # The caller already scheduled the reaction for this message.
+            continue
+        _schedule_reaction(chat, mid, emoji, bet_info=resolved)
+        try:
+            mark_bet_for_message(chat, mid)
+            record_placement_outcome(
+                chat,
+                mid,
+                PlacementOutcomeReason.PLACED,
+                reason="placed",
+                signature=sig,
+                skipped=False,
+            )
+        except Exception:
+            pass
+
+
 def _finalize_placement_outcome(
     resolved: Dict[str, Any],
     chat: Optional[str],
@@ -2212,6 +2290,20 @@ def _finalize_placement_outcome(
         reaction if reaction is not None else reaction_for_outcome(outcome.value),
         bet_info=resolved,
     )
+    if outcome is PlacementOutcomeReason.PLACED and resolved.get("bet_signature"):
+        related_update = _update_bet_messages_for_signature(
+            chat,
+            message_id,
+            resolved,
+            reaction or REACTION_PLACED,
+        )
+        try:
+            spawn_background(related_update)
+        except RuntimeError:
+            # Direct/unit-test call without a running loop; close the coroutine
+            # to avoid an unawaited-coroutine warning. The current message still
+            # receives the reaction scheduled above.
+            related_update.close()
 
 
 def _mark_bet_processed(resolved: Dict[str, Any], chat: Optional[str], message_id: Optional[int]) -> None:
