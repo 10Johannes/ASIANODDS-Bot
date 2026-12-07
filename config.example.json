@@ -80,5 +80,6 @@
       "max_unit": 2,
       "raise_to_bookie_minimum": false
     }
-  }
+  },
+  "history_timezone": "UTC"
 }

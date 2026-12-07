@@ -146,3 +146,56 @@ def export_bets_to_excel(bets: List[Dict[str, Any]], file_path: str) -> str:
     _atomic_save_workbook(wb, path)
     return str(path)
 
+
+def export_rows_to_excel(
+    rows: List[Dict[str, Any]],
+    file_path: str,
+    *,
+    columns: Optional[List[str]] = None,
+    sheet_title: str = "History",
+) -> str:
+    """Export already-normalized rows (history/statement) with explicit columns."""
+    path = Path(file_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = (sheet_title or "History")[:31]
+
+    if not rows:
+        ws.append(["No rows returned for the requested period."])
+        _atomic_save_workbook(wb, path)
+        return str(path)
+
+    if columns is None:
+        columns = []
+        for row in rows:
+            for key in row.keys():
+                if key not in columns:
+                    columns.append(key)
+
+    ws.append(list(columns))
+    winloss_values: List[float] = []
+    for row in rows:
+        ws.append([_normalize_cell(row.get(column, "")) for column in columns])
+        if "WinLoss" in columns:
+            value = _extract_winloss(row)
+            if value is not None:
+                winloss_values.append(value)
+
+    if "WinLoss" in columns and winloss_values:
+        idx = list(columns).index("WinLoss")
+        ws.append([])
+        for label, value in (
+            ("Total Loss", sum(v for v in winloss_values if v < 0)),
+            ("Total Win", sum(v for v in winloss_values if v > 0)),
+            ("Total Sum", sum(winloss_values)),
+        ):
+            summary_row = [""] * len(columns)
+            summary_row[0] = label
+            summary_row[idx] = round(value, 2)
+            ws.append(summary_row)
+
+    _atomic_save_workbook(wb, path)
+    return str(path)
+

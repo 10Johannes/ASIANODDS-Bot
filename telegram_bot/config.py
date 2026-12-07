@@ -180,6 +180,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # the package default, ``bot2bet.log``).
     "log_to_file": False,
     "log_file": "",
+    # Timezone used to interpret /bethistory and /accountstatement dates.
+    # The AsianOdds platform display and history summaries align with UTC.
+    "history_timezone": "UTC",
     # Telegram reaction status markers on the original tip message:
     # 👍 taken, 👀 retakeable, 👎 permanently skipped, ⚡ dry run.
     # Reactions are best-effort and never affect betting.
@@ -472,6 +475,9 @@ def _normalize_config(data: Dict[str, Any], trusted: bool) -> Dict[str, Any]:
         DEFAULT_CONFIG["log_to_file"],
     )
     merged["log_file"] = str(merged.get("log_file") or "")
+    merged["history_timezone"] = (
+        str(merged.get("history_timezone") or "UTC").strip() or "UTC"
+    )
     for key in ("telegram_reactions_enabled", "telegram_reactions_catch_up"):
         merged[key] = _coerce_bool(
             merged.get(key, DEFAULT_CONFIG[key]), DEFAULT_CONFIG[key]

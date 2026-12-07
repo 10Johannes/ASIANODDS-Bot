@@ -32,6 +32,15 @@ from .commands.leagues import LEAGUES_COMMANDS, handle_leagues_command
 from .commands.oddsinfo import ODDS_INFO_COMMANDS, handle_odds_info_command
 from .commands.balance import handle_balance_command
 from .commands.bets import handle_bets_command
+from .commands.bethistory import BETHISTORY_COMMANDS, handle_bethistory_command
+from .commands.accountstatement import (
+    ACCOUNTSTATEMENT_COMMANDS,
+    handle_accountstatement_command,
+)
+from .commands.exportwagers import (
+    EXPORTWAGERS_COMMANDS,
+    handle_exportwagers_command,
+)
 from .commands.nonrunningbets import handle_nonrunningbets_command
 from .commands.settledbets import handle_settledbets_command
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
@@ -620,9 +629,7 @@ def _channel_settings_has_key(cfg: Dict[str, Any], candidate: Optional[str]) -> 
     return False
 from .api import (
     AsianOddsClient,
-    format_history_statement_date,
     parse_account_summary_fields,
-    parse_history_statement,
 )
 from .parser import parse_bet_message, set_runtime_api_sport_ids, extract_kickoff_ts
 from .resolver import resolve_event_and_line, verify_resolved_players
@@ -645,7 +652,6 @@ from .betting import (
 )
 from .bet_queue import BetPlacementQueue, PlacementJob
 from .maintenance import check_api_maintenance
-from .export import export_bets_to_excel
 from .logger import log_message, async_log_sink, format_bet_context
 from .reactions import (
     REACTION_DRY_RUN,
@@ -1062,27 +1068,6 @@ async def _retake_sweeper(
         except Exception:
             logger.exception("Retake sweeper failed")
         await asyncio.sleep(_RETAKE_SWEEP_INTERVAL_SECONDS)
-
-
-def _extract_bets_for_export(payload: Optional[Dict[str, Any]]) -> list[Dict[str, Any]]:
-    """Normalize AsianOdds bet payloads into a single list."""
-    if not payload:
-        return []
-
-    bets: list[Dict[str, Any]] = []
-    
-    # Documented format: {"Code": 0, "Data": [...]}
-    if isinstance(payload.get("Data"), list):
-        bets.extend(payload["Data"])
-        return bets
-    
-    # Legacy format: Result.Bets or Result.RunningBets
-    result = payload.get("Result", {})
-    bet_list = result.get("Bets") or result.get("RunningBets") or result.get("NonRunningBets")
-    if isinstance(bet_list, list):
-        bets.extend(bet_list)
-
-    return bets
 
 
 # F8 (plan 7.2). The Telethon client's `chats=` list is fixed when it is
@@ -1866,114 +1851,6 @@ def _bet_type_label(resolved: Dict[str, Any], straight: Optional[dict] = None) -
     if market in {"total points match", "team total points match"}:
         return "TOTAL_POINTS"
     return (resolved.get("market_type") or "UNKNOWN").upper()
-
-
-def _format_history_statement_reply(
-    parsed: Dict[str, Any],
-    *,
-    from_label: str,
-    to_label: str,
-    bookies: str,
-) -> str:
-    lines = [
-        "📒 *History statement*",
-        f"📅 {from_label} → {to_label}",
-        f"🏦 Bookies: {bookies}",
-        "",
-        f"💰 Total turnover: {parsed['total_turnover']:.2f}",
-        f"📈 Total win/loss: {parsed['total_win_loss']:+.2f}",
-        f"💵 Total commission: {parsed['total_commission']:.2f}",
-    ]
-    items = parsed.get("items") or []
-    if not items:
-        lines.append("\n_No daily rows returned for this range._")
-        return "\n".join(lines)
-
-    lines.append(f"\n*Daily rows ({len(items)}):*")
-    for i, row in enumerate(items[:25], 1):
-        day = row.get("date_day") or "?"
-        dow = row.get("date_day_name") or ""
-        dow_str = f" ({dow})" if dow else ""
-        remark = row.get("remark") or ""
-        remark_str = f" — {remark}" if remark else ""
-        lines.append(
-            f"{i}. {day}{dow_str}{remark_str}\n"
-            f"   Turnover {row.get('turnover', 0):.2f} | "
-            f"W/L {row.get('win_loss', 0):+.2f} | "
-            f"Balance {row.get('balance', 0):.2f}"
-        )
-    if len(items) > 25:
-        lines.append(f"\n_… and {len(items) - 25} more day(s)._")
-    return "\n".join(lines)
-
-
-def _parse_history_statement_date_range(
-    parts: list[str],
-) -> tuple[Optional[datetime], Optional[datetime], Optional[str], Optional[str]]:
-    """
-  Parse /historystatement args.
-
-  Returns (from_dt, to_dt, bookies, error_message).
-  """
-    fmt_inputs = ["%Y-%m-%d", "%m/%d/%Y"]
-    max_span_days = 90
-    bookies: Optional[str] = None
-    args_only = list(parts)
-
-    if args_only:
-        last = args_only[-1]
-        if (
-            not re.match(r"^\d{4}-\d{2}-\d{2}$", last)
-            and not re.match(r"^\d{1,2}/\d{1,2}/\d{4}$", last)
-            and not last.isdigit()
-            and ("," in last or last.isalpha())
-        ):
-            bookies = args_only.pop()
-
-    def _parse_date(text: str) -> Optional[datetime]:
-        for fmt in fmt_inputs:
-            try:
-                return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
-            except ValueError:
-                continue
-        return None
-
-    if not args_only:
-        to_dt = datetime.now(timezone.utc)
-        from_dt = to_dt - timedelta(days=7)
-    elif len(args_only) == 1:
-        try:
-            days = int(args_only[0])
-        except ValueError:
-            return None, None, None, (
-                "Usage: /historystatement [days] [bookies] or "
-                "/historystatement YYYY-MM-DD YYYY-MM-DD [bookies]"
-            )
-        if days <= 0 or days > max_span_days:
-            return None, None, None, f"Days must be between 1 and {max_span_days}."
-        to_dt = datetime.now(timezone.utc)
-        from_dt = to_dt - timedelta(days=days)
-    elif len(args_only) == 2:
-        from_dt = _parse_date(args_only[0])
-        to_dt = _parse_date(args_only[1])
-        if not from_dt or not to_dt:
-            return None, None, None, (
-                "Dates must be in YYYY-MM-DD or MM/DD/YYYY format."
-            )
-        if from_dt > to_dt:
-            return None, None, None, "From-date must be on or before to-date."
-        if (to_dt - from_dt).days > max_span_days:
-            return None, None, None, f"Date range cannot exceed {max_span_days} days."
-    else:
-        return None, None, None, (
-            "Usage: /historystatement [days] [bookies] or "
-            "/historystatement YYYY-MM-DD YYYY-MM-DD [bookies]"
-        )
-
-    now_utc = datetime.now(timezone.utc)
-    if to_dt > now_utc:
-        return None, None, None, "To-date cannot be in the future."
-    return from_dt, to_dt, bookies, None
 
 
 def _sport_emoji(sport: str) -> str:
@@ -4313,6 +4190,12 @@ def run() -> None:
                 await handle_bets_command(event, cfg, client_api)
                 return
 
+            elif cmd in BETHISTORY_COMMANDS:
+                await handle_bethistory_command(
+                    event, cfg, client_api, client, parts[1:]
+                )
+                return
+
             elif cmd == "/queuestatus":
                 status_cfg = load_config()
                 enabled = bool(status_cfg.get("bet_queue_enabled", True))
@@ -4362,180 +4245,16 @@ def run() -> None:
                 await handle_settledbets_command(event, cfg, client_api)
                 return
 
-            elif cmd in ("/historystatement", "/statement"):
-                from_dt, to_dt, bookies_arg, err = _parse_history_statement_date_range(parts[1:])
-                if err:
-                    await event.reply(f"⚠️ {err}")
-                    return
-                bookies = (bookies_arg or client_api.default_bookies or "all").strip()
-                if bookies.upper() == "ALL":
-                    bookies = "all"
-                from_api = format_history_statement_date(from_dt)
-                to_api = format_history_statement_date(to_dt)
-                from_label = from_dt.strftime("%Y-%m-%d")
-                to_label = to_dt.strftime("%Y-%m-%d")
-                try:
-                    status_msg = await event.reply(
-                        f"⏳ Fetching history statement {from_label} → {to_label}…"
-                    )
-                    data = await asyncio.to_thread(
-                        client_api.get_history_statement,
-                        from_date=from_api,
-                        to_date=to_api,
-                        bookies=bookies,
-                    )
-                    parsed = parse_history_statement(data)
-                    text = _format_history_statement_reply(
-                        parsed,
-                        from_label=from_label,
-                        to_label=to_label,
-                        bookies=bookies,
-                    )
-                    if status_msg:
-                        await status_msg.edit(text, parse_mode="markdown")
-                    else:
-                        await event.reply(text, parse_mode="markdown")
-                except Exception as exc:
-                    await event.reply(f"⚠️ Failed to fetch history statement: {exc}")
+            elif cmd in ACCOUNTSTATEMENT_COMMANDS:
+                await handle_accountstatement_command(
+                    event, cfg, client_api, client, parts[1:]
+                )
                 return
 
-            elif cmd == "/exportwagers":
-                fmt_input = "%Y-%m-%d"
-                fmt_api = "%Y-%m-%dT%H:%M:%SZ"
-                max_span_days = 30
-                allowed_lists = {"running": "RUNNING", "settled": "SETTLED", "all": "ALL", "both": "ALL"}
-                output_styles = {"excel": "excel", "json": "json"}
-
-                def _parse_date(text: str) -> Optional[datetime]:
-                    try:
-                        return datetime.strptime(text, fmt_input).replace(tzinfo=timezone.utc)
-                    except ValueError:
-                        return None
-
-                from_dt: Optional[datetime] = None
-                to_dt: Optional[datetime] = None
-                betlist_choice = "ALL"
-                output_style = "excel"
-
-                args_only = parts[1:]
-                # Optional output style at the end (excel|json)
-                if args_only and args_only[-1].lower() in output_styles:
-                    output_style = output_styles[args_only.pop(-1).lower()]
-                # Optional betlist arg before that
-                if args_only and args_only[-1].lower() in allowed_lists:
-                    betlist_choice = allowed_lists[args_only.pop(-1).lower()]
-
-                if not args_only:
-                    to_dt = datetime.now(timezone.utc)
-                    from_dt = to_dt - timedelta(days=7)
-                elif len(args_only) == 1:
-                    days_raw = args_only[0]
-                    days = None
-                    try:
-                        days = int(days_raw)
-                    except ValueError:
-                        await event.reply("⚠️ Usage: /exportwagers [days<=30] [running|settled|all] or /exportwagers YYYY-MM-DD YYYY-MM-DD [running|settled|all]")
-                        return
-                    if days <= 0 or days > max_span_days:
-                        await event.reply(f"⚠️ Days must be between 1 and {max_span_days}.")
-                        return
-                    to_dt = datetime.now(timezone.utc)
-                    from_dt = to_dt - timedelta(days=days)
-                elif len(args_only) == 2:
-                    from_dt = _parse_date(args_only[0])
-                    to_dt = _parse_date(args_only[1])
-                    if not from_dt or not to_dt:
-                        await event.reply("⚠️ Dates must be in YYYY-MM-DD format.")
-                        return
-                    if from_dt > to_dt:
-                        await event.reply("⚠️ From-date must be before to-date.")
-                        return
-                    if (to_dt - from_dt).days > max_span_days:
-                        await event.reply(f"⚠️ Date range cannot exceed {max_span_days} days.")
-                        return
-                    # Extend to include the entire to-date
-                    to_dt = to_dt + timedelta(days=1) - timedelta(seconds=1)
-                else:
-                    await event.reply("⚠️ Usage: /exportwagers [days<=30] [running|settled|all] [excel|json] or /exportwagers YYYY-MM-DD YYYY-MM-DD [running|settled|all] [excel|json]")
-                    return
-
-                now_utc = datetime.now(timezone.utc)
-                if to_dt > now_utc:
-                    await event.reply("⚠️ To-date cannot be in the future.")
-                    return
-                if from_dt > to_dt:
-                    await event.reply("⚠️ From-date must be before to-date.")
-                    return
-
-                status_msg = None
-                temp_path = None
-                try:
-                    range_desc = f"{from_dt.strftime(fmt_input)} → {to_dt.strftime(fmt_input)}"
-                    list_desc = betlist_choice.capitalize()
-                    status_msg = await event.reply(f"⏳ Fetching {list_desc.lower()} wager history for {range_desc} ({output_style})...")
-                    bets_payload = await asyncio.to_thread(
-                        client_api.get_bets,
-                        betlist=betlist_choice,
-                        from_date=from_dt.strftime(fmt_api),
-                        to_date=to_dt.strftime(fmt_api),
-                    )
-                    if output_style == "json":
-                        import json as _json
-                        pretty = _json.dumps(bets_payload, indent=2, ensure_ascii=False)
-                        # Telegram has ~4k char limit per message; send as file if large
-                        if len(pretty) > 3500:
-                            with tempfile.NamedTemporaryFile(delete=False, suffix=".json", mode="w", encoding="utf-8") as tmp:
-                                tmp.write(pretty)
-                                temp_path = tmp.name
-                            await client.send_file(
-                                event.chat_id,
-                                temp_path,
-                                caption=f"📄 Raw JSON wager data\nRange: {range_desc}\nType: {list_desc}",
-                                reply_to=event.id,
-                            )
-                        else:
-                            await event.reply(f"```json\n{pretty}\n```", parse_mode="markdown")
-                        if status_msg:
-                            await status_msg.edit("✅ Wager history JSON ready.")
-                    else:
-                        bets = _extract_bets_for_export(bets_payload)
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
-                            temp_path = tmp.name
-                        export_bets_to_excel(bets, temp_path)
-                        caption = (
-                            "📊 *Wager History Export*\n"
-                            f"Range: {range_desc}\n"
-                            f"Type: {list_desc}\n"
-                            f"Rows: {len(bets)}"
-                        )
-                        await client.send_file(
-                            event.chat_id,
-                            temp_path,
-                            caption=caption,
-                            parse_mode="markdown",
-                            reply_to=event.id,
-                        )
-                        if status_msg:
-                            await status_msg.edit("✅ Wager history ready.")
-                except Exception as exc:
-                    resp_detail = ""
-                    resp = getattr(exc, "response", None)
-                    if resp is not None:
-                        try:
-                            resp_detail = "\nAPI response:\n" + json.dumps(resp.json(), indent=2)
-                        except Exception:
-                            if resp.text:
-                                resp_detail = f"\nAPI response text:\n{resp.text[:500]}"
-                    if status_msg:
-                        await status_msg.edit(f"⚠️ Export failed: {exc}{resp_detail}")
-                    else:
-                        await event.reply(f"⚠️ Export failed: {exc}{resp_detail}")
-                finally:
-                    if temp_path and os.path.exists(temp_path):
-                        try:
-                            os.remove(temp_path)
-                        except Exception:
-                            pass
+            elif cmd in EXPORTWAGERS_COMMANDS:
+                await handle_exportwagers_command(
+                    event, cfg, client_api, client, parts[1:]
+                )
                 return
 
             elif cmd == "/forceoutgoing" and len(parts) > 1:
@@ -5362,9 +5081,11 @@ def _help_sections() -> list[str]:
             "📋 `/nonrunningbets` — All non-running bets (pending/rejected/settled)\n"
             "✅ `/settledbets` — Settled only (Won/Lost/Void)\n"
             "📋 `/showconfig` — Current configuration\n"
-            "📊 `/exportwagers [days|dates] [running|settled|all] [excel|json]` — Wager export (default 7d, max 30d span)\n"
-            "📒 `/historystatement [days] [bookies]` — Daily statement (default 7d)\n"
-            "📒 `/historystatement YYYY-MM-DD YYYY-MM-DD [bookies]` — Statement range (max 90d)\n\n"
+            "📊 `/exportwagers [days|dates] [running|settled|all|rejected] [excel|json]` — Wager export (default 7d, max 30d)\n"
+            "📒 `/bethistory [today|yesterday|7d|dates] [running|rejected|settled]` — Bet history with P&L\n"
+            "📒 `/bethistory export excel|json [range|filter]` — Export bet history\n"
+            "📒 `/accountstatement [7d|dates] [bookies]` — Account transactions (alias: `/historystatement`)\n"
+            "📒 `/accountstatement export excel|json [range]` — Export account statement\n\n"
             "💰 *Betting Settings:*\n"
             "💶 `/stake <value>` — Base stake (min €5)\n"
             "📉 `/minstake` `/maxstake` — Stake limits\n"
