@@ -153,6 +153,42 @@ def test_minus_1601_is_maintenance() -> None:
         _client()._parse_response(FakeResponse(payload), "Login")
 
 
+def test_3et_announcement_is_not_api_maintenance() -> None:
+    """A bookie announcement appended to a successful Login is not downtime.
+
+    The login reply is SuccessfulLogin=true with a Register instruction. The
+    appended 3ET maintenance notice used to make the client raise before it
+    could register, blocking every API call.
+    """
+    payload = {
+        "Code": 0,
+        "Message": None,
+        "Result": {
+            "SuccessfulLogin": True,
+            "Token": "token",
+            "Key": "key",
+            "Url": "https://webapi70.asianodds88.com/AsianOddsService",
+            "TextMessage": (
+                "You need to register your key and token within 60 seconds at "
+                "the URL provided.  - ANNOUNCEMENT:[--- Dear valued customers. "
+                "3et is currently undergoing  maintenance. Odds in Asianodds "
+                "will be unavailable for this period of time.] -"
+            ),
+        },
+    }
+
+    assert response_indicates_maintenance(payload)[0] is False
+    assert _client()._parse_response(FakeResponse(payload), "Login") is payload
+
+
+def test_maintenance_before_an_announcement_is_still_detected() -> None:
+    payload = {
+        "Code": 0,
+        "Message": "Server is under maintenance - ANNOUNCEMENT:[3et maintenance]",
+    }
+    assert response_indicates_maintenance(payload)[0] is True
+
+
 def test_positive_codes_are_informational_not_errors() -> None:
     payload = {"Code": 1300, "Result": {"Message": "partial success"}}
     assert classify_api_error(1300).category == ERROR_INFO

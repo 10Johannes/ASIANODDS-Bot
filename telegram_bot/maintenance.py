@@ -26,6 +26,18 @@ _MAINTENANCE_PATTERNS = (
 # maintenance code from Login. -503/-999 remain as legacy operational hints.
 _MAINTENANCE_CODE_HINTS = frozenset({-503, -999, -1601})
 
+# AsianOdds appends a platform/bookie announcement to unrelated responses, e.g.
+# "... - ANNOUNCEMENT:[... 3et is currently undergoing maintenance ...] -".
+# A maintenance keyword inside that appendix is NOT API maintenance: treating it
+# as such blocked successful Login/Register replies and stopped authentication.
+_ANNOUNCEMENT_RE = re.compile(r"\s*-\s*ANNOUNCEMENT\s*:.*$", re.IGNORECASE | re.DOTALL)
+
+
+def _strip_announcement(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    return _ANNOUNCEMENT_RE.sub("", str(text)).strip()
+
 
 def text_indicates_maintenance(text: Optional[str]) -> bool:
     if not text:
@@ -55,7 +67,7 @@ def response_indicates_maintenance(data: Any) -> Tuple[bool, str]:
     elif result is not None:
         parts.append(str(result))
 
-    combined = " ".join(p for p in parts if p).strip()
+    combined = _strip_announcement(" ".join(p for p in parts if p).strip())
     if text_indicates_maintenance(combined):
         return True, combined or "API maintenance"
 
@@ -69,7 +81,7 @@ def exception_indicates_maintenance(exc: BaseException) -> Tuple[bool, str]:
     if isinstance(exc, AsianOddsMaintenanceError):
         return True, str(exc)
 
-    msg = str(exc or "").strip()
+    msg = _strip_announcement(str(exc or "").strip())
     if text_indicates_maintenance(msg):
         return True, msg
     if "503" in msg and ("unavailable" in msg.lower() or "service" in msg.lower()):
