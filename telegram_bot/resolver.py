@@ -1470,8 +1470,8 @@ async def resolve_event_and_line(
         
         if market_lower in ("ml match", "ml set 1"):
             # Moneyline / 1X2 — use first game with non-empty 1X2 odds
-            # BEST section format:
-            #   Soccer 1X2: "BEST=HomeBookie HomeOdds,DrawBookie DrawOdds,AwayBookie AwayOdds"
+            # BEST section format (documented AsianOdds order):
+            #   Soccer 1X2: "BEST=HomeBookie HomeOdds,AwayBookie AwayOdds,DrawBookie DrawOdds"
             #   Tennis ML:  "BEST=HomeBookie HomeOdds,AwayBookie AwayOdds,Bookie " (no draw)
             selection_type = bet_info.get("selection_type", "home")
             
@@ -1507,16 +1507,13 @@ async def resolve_event_and_line(
                         )
                         best_game_for_id = None
                         break
-                    odds_position = 1  # Draw is position 1 in a 3-way market
+                    # Documented order is Home, Away, Draw. The third slot is the
+                    # draw; slot 1 is the away price.
+                    odds_position = 2
                 elif selection_type == "away":
-                    if (not is_tennis_ml) and not third_valid:
-                        bet_info["_skip_reason"] = (
-                            "1X2 away price slot is missing/malformed; refusing to "
-                            "substitute the draw price"
-                        )
-                        best_game_for_id = None
-                        break
-                    odds_position = 2 if third_valid else 1
+                    # Away is slot 1 in both soccer 1X2 and tennis ML. A missing
+                    # soccer draw slot does not change the away price.
+                    odds_position = 1
                 else:
                     bet_info["_skip_reason"] = (
                         f"Unknown selection {selection_type!r}; refusing to guess a price slot"

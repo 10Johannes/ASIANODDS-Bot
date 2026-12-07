@@ -108,6 +108,83 @@ def _resolve(bet: Dict[str, Any], client: _ResolverClient):
     )
 
 
+class _NoPlacementClient(_ResolverClient):
+    """Let GetPlacementInfo return no rows so the feed-selected price survives."""
+
+    def get_placement_info(self, **kwargs: Any) -> Dict[str, Any]:
+        self.placement_calls.append(kwargs)
+        return {"Result": {"OddsPlacementData": []}}
+
+
+def _draw_or_away_tip(selection_type: str, odds: float) -> Dict[str, Any]:
+    return {
+        "sport": "Soccer",
+        "sportId": 1,
+        "home": "Fiorentina",
+        "away": "Cagliari",
+        "title": "Italy - Serie A",
+        "market_type": "ML Match",
+        "selection": "Draw" if selection_type == "draw" else "Cagliari",
+        "selection_type": selection_type,
+        "side": selection_type,
+        "handicap": None,
+        "odds": odds,
+        "stake": 15.0,
+        "match_date": "2099-01-01",
+    }
+
+
+# Documented order is Home, Away, Draw. The third BEST slot is the draw.
+_ONE_X_TWO = (
+    "PIN=1.763,4.80,3.93;SBT=1.768,4.841,3.876;"
+    "BEST=SBT 1.768,3ET 4.92,3ET 3.93"
+)
+
+
+def test_1x2_draw_reads_the_third_slot_not_the_away_slot() -> None:
+    _seed_mirror(
+        1,
+        [
+            _match_game(
+                "Fiorentina",
+                "Cagliari",
+                111,
+                222,
+                "Italy - Serie A",
+                odds_1x2=_ONE_X_TWO,
+            )
+        ],
+    )
+    bet = _draw_or_away_tip("draw", 3.97)
+
+    _resolve(bet, _NoPlacementClient())
+
+    assert bet.get("api_odds") == 3.93
+    assert bet.get("preferred_bookie") == "3ET"
+
+
+def test_1x2_away_reads_the_second_slot() -> None:
+    _seed_mirror(
+        1,
+        [
+            _match_game(
+                "Fiorentina",
+                "Cagliari",
+                111,
+                222,
+                "Italy - Serie A",
+                odds_1x2=_ONE_X_TWO,
+            )
+        ],
+    )
+    bet = _draw_or_away_tip("away", 4.92)
+
+    _resolve(bet, _NoPlacementClient())
+
+    assert bet.get("api_odds") == 4.92
+    assert bet.get("preferred_bookie") == "3ET"
+
+
 # ---------------------------------------------------------------------------
 # FIX-04: tennis unit is a hard constraint, not a search hint
 # ---------------------------------------------------------------------------
@@ -244,9 +321,27 @@ def test_429_feed_rate_limit_does_not_mark_tip_odds_as_verified(caplog) -> None:
     assert any("429" in record.message for record in caplog.records)
 
 
-def test_malformed_third_1x2_slot_never_borrows_the_draw_price() -> None:
-    # Soccer 1X2: the third BEST slot is empty, so an away selection cannot be
-    # mapped. The old code read slot 1 (draw) and bet the wrong outcome.
+def test_missing_draw_slot_does_not_block_away_selection() -> None:
+    # Feed order is Home, Away, Draw. The empty third slot is the draw; an away
+    # selection still reads the valid second slot and must not be skipped.
+    _seed_mirror(1, [
+        _match_game(
+            "Roma", "Lazio", 1, 101, "Serie A",
+            odds_1x2="PIN=2.10,3.30,;BEST=PIN 2.10,PIN 3.30,",
+        )
+    ])
+    bet = {
+        "home": "Roma", "away": "Lazio", "sportId": 1,
+        "market_type": "ML Match", "selection_type": "away",
+        "odds": 3.30, "stake": 15.0, "match_date": "2099-01-01",
+    }
+    _resolve(bet, _NoPlacementClient())
+    assert bet.get("api_odds") == 3.30
+    assert bet.get("preferred_bookie") == "PIN"
+    assert "1X2 away" not in (bet.get("_skip_reason") or "")
+
+
+def test_missing_draw_slot_fails_closed_for_draw_selection() -> None:
     _seed_mirror(1, [
         _match_game(
             "Roma", "Lazio", 1, 101, "Serie A",
@@ -256,11 +351,12 @@ def test_malformed_third_1x2_slot_never_borrows_the_draw_price() -> None:
     client = _ResolverClient()
     bet = {
         "home": "Roma", "away": "Lazio", "sportId": 1,
-        "market_type": "ML Match", "selection_type": "away",
+        "market_type": "ML Match", "selection_type": "draw",
+        "odds": 3.30, "stake": 15.0, "match_date": "2099-01-01",
     }
     assert _resolve(bet, client) is None
     assert client.placement_calls == []
-    assert "1X2 away" in (bet.get("_skip_reason") or "")
+    assert "1X2 draw" in (bet.get("_skip_reason") or "")
     assert bet.get("api_odds") is None
 
 

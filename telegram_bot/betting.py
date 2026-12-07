@@ -47,14 +47,18 @@ def _get_odds_index(odds_name: str, game_type: str) -> int:
     
     For Handicap (H): "BOOKIE=HomeOdds,AwayOdds" -> HomeOdds=0, AwayOdds=1
     For OverUnder (O): "BOOKIE=OverOdds,UnderOdds" -> OverOdds=0, UnderOdds=1
-    For 1X2 (X): "BOOKIE=HomeOdds,DrawOdds,AwayOdds" -> HomeOdds=0, DrawOdds=1, AwayOdds=2
+    For 1X2 (X): "BOOKIE=HomeOdds,AwayOdds,DrawOdds" -> HomeOdds=0, AwayOdds=1, DrawOdds=2
+
+    The 1X2 order is documented by AsianOdds as Home, Away, Draw. It is NOT
+    Home, Draw, Away: reading slot 1 as the draw selects the away price and
+    sends it to a Draw market.
     """
     if game_type == "X":
         if odds_name == "HomeOdds":
             return 0
-        elif odds_name == "DrawOdds":
-            return 1
         elif odds_name == "AwayOdds":
+            return 1
+        elif odds_name == "DrawOdds":
             return 2
     elif game_type == "H":
         if odds_name == "HomeOdds":

@@ -16,6 +16,9 @@ def _bet(**overrides):
         "gameType": "X",
         "marketTypeId": 1,
         "odds_name": "DrawOdds",
+        "selection": "Draw",
+        "selection_type": "draw",
+        "side": "draw",
         "sportId": 1,
         "market_type": "ml match",
         "stake": 5.0,
@@ -40,6 +43,35 @@ def _bet(**overrides):
     }
     bet.update(overrides)
     return bet
+
+
+def test_1x2_feed_order_is_home_away_draw():
+    from telegram_bot.betting import _feed_bookie_prices
+
+    raw = "PIN=1.763,4.80,3.93;SBT=1.768,4.841,3.876"
+
+    assert _feed_bookie_prices(raw, "X", "HomeOdds") == {"PIN": 1.763, "SBT": 1.768}
+    assert _feed_bookie_prices(raw, "X", "AwayOdds") == {"PIN": 4.80, "SBT": 4.841}
+    assert _feed_bookie_prices(raw, "X", "DrawOdds") == {"PIN": 3.93, "SBT": 3.876}
+
+
+def test_draw_payload_uses_the_third_slot_not_the_away_slot():
+    bet = _bet(
+        placement_data=[
+            {
+                "Bookie": "PIN",
+                "Odds": 3.93,
+                "MinimumAmount": 22,
+                "MaximumAmount": 5000,
+            }
+        ],
+        feed_bookie_odds="PIN=1.763,4.80,3.93;BEST=PIN 1.763,PIN 4.80,PIN 3.93",
+    )
+
+    payload = build_place_bet_payload(bet)
+
+    assert "PIN:3.93" in payload["bookie_odds"]
+    assert "PIN:4.8" not in payload["bookie_odds"]
 
 
 def test_feed_price_replaces_stale_placement_quote():
