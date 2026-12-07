@@ -341,9 +341,9 @@ class TestConfigDefault:
         assert dry_run_enabled({}) is False
         assert dry_run_enabled(None) is False
 
-    def test_dry_run_is_independent_of_force_flags(self) -> None:
-        """force_incoming/force_outgoing must not imply or suppress dry-run."""
-        cfg = {"force_incoming": True, "force_outgoing": True}
+    def test_dry_run_is_independent_of_force_outgoing(self) -> None:
+        """force_outgoing must not imply or suppress dry-run."""
+        cfg = {"force_outgoing": True}
         assert dry_run_enabled(cfg) is False
         cfg["placement_dry_run"] = True
         assert dry_run_enabled(cfg) is True

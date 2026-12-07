@@ -58,7 +58,6 @@
   "auto_restart_at": "03:00",
   "auto_restart_timezone": null,
   "force_outgoing": false,
-  "force_incoming": false,
   "placement_dry_run": false,
   "fail_closed_on_unknown_guard": true,
   "min_remaining_balance": 0.0,

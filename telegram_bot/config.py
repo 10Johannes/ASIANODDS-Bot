@@ -153,7 +153,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_restart_timezone": None,
     # Force modes
     "force_outgoing": False,
-    "force_incoming": False,
     # Diagnostic mode: run the whole pipeline (parse, resolve, enrich, dedup,
     # confidence ladder, odds tolerance, duplicate guard) and log the full
     # decision, but replace PlaceBet with an inert synthetic result. No money
@@ -420,7 +419,7 @@ def _normalize_config(data: Dict[str, Any], trusted: bool) -> Dict[str, Any]:
     # Force flags are operator-edited too: use the same string-aware parser as
     # every other boolean knob. ``bool("false")`` is True, which would silently
     # force a direction the operator meant to disable.
-    for key in ("force_outgoing", "force_incoming", "auto_restart_enabled"):
+    for key in ("force_outgoing", "auto_restart_enabled"):
         merged[key] = _coerce_bool(merged.get(key, DEFAULT_CONFIG[key]), DEFAULT_CONFIG[key])
     merged["fail_closed_on_unknown_guard"] = _coerce_bool(
         merged.get(

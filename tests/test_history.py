@@ -50,10 +50,23 @@ REJECTED = {
     "InternalReferenceNumber": "T-REJ",
 }
 
+PENDING = {
+    "Status": "Pending",
+    "HomeName": "Entella",
+    "AwayName": "Sturm",
+    "BetType": "1",
+    "Bookie": "PIN",
+    "Stake": 10,
+    "Odds": 2.1,
+    "BetPlacementReference": "WA-PEND",
+    "InternalReferenceNumber": "T-PEND",
+}
+
 
 def _result():
     return {
         "running": [RUNNING],
+        "pending": [PENDING],
         "summaries": {date(2026, 12, 7): [SETTLED, SETTLED_DUP, REJECTED]},
         "errors": {},
         "running_error": None,
@@ -117,10 +130,11 @@ def test_history_timezone_can_shift_today():
 
 def test_normalize_history_statuses_duplicates_and_filters():
     rows = history.normalize_bet_history(_result(), {"history_timezone": "UTC"})
-    assert len(rows) == 4
+    assert len(rows) == 5
 
     by_kind = {row["Kind"]: row for row in rows if row["Kind"] != "settled"}
     assert by_kind["running"]["Status"] == "Running"
+    assert by_kind["pending"]["Status"] == "Pending"
     assert by_kind["rejected"]["Status"] == "Rejected"
     assert by_kind["rejected"]["Message"] == "Odd changed to lower price."
 
@@ -131,6 +145,11 @@ def test_normalize_history_statuses_duplicates_and_filters():
     assert len(
         history.normalize_bet_history(
             _result(), {"history_timezone": "UTC"}, status_filter="running"
+        )
+    ) == 1
+    assert len(
+        history.normalize_bet_history(
+            _result(), {"history_timezone": "UTC"}, status_filter="pending"
         )
     ) == 1
     assert len(
@@ -151,6 +170,8 @@ def test_history_totals_and_formatting():
     totals = history.history_totals(rows, result)
     assert totals["settled_pnl"] == 27.72
     assert totals["running_exposure"] == 22
+    assert totals["pending_exposure"] == 10
+    assert totals["pending_count"] == 1
     assert totals["rejected_count"] == 1
     assert totals["credit"] == 975.71
 
@@ -165,6 +186,7 @@ def test_history_totals_and_formatting():
     text = "\n".join(chunks)
     assert "Bet history" in text
     assert "Running (current)" in text
+    assert "Pending (current)" in text
     assert "Won" in text
     assert "Rejected" in text
     assert "dup ref" in text

@@ -1,4 +1,4 @@
-"""Bet-history aggregation and formatting for /bethistory and /exportwagers.
+"""Bet-history aggregation and formatting for /bethistory.
 
 History dates are interpreted in ``history_timezone`` (default UTC). The
 AsianOdds platform's ``StartsOn`` display and the per-day history summaries were
@@ -31,7 +31,10 @@ TELEGRAM_CHUNK_LIMIT = 3500
 SUMMARY_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 _CACHE_LOCK = asyncio.Lock()
 
-_STATUS_FILTERS = {"running", "rejected", "settled"}
+_STATUS_FILTERS = {"running", "pending", "rejected", "settled"}
+# GetBets rows that are placed but not yet running/settled. Kept separate from
+# the day summaries because those only report settled/rejected history.
+_PENDING_STATUSES = {"pending", "sending", "processing", "queued"}
 
 BET_EXPORT_COLUMNS = [
     "Date",
@@ -239,11 +242,13 @@ def _row_from_summary(row: Dict[str, Any], day: date, tz: Any) -> Dict[str, Any]
     }
 
 
-def _row_from_running(row: Dict[str, Any], tz: Any) -> Dict[str, Any]:
+def _row_from_current(
+    row: Dict[str, Any], tz: Any, *, kind: str, status: str
+) -> Dict[str, Any]:
     return {
         "Date": None,
-        "Kind": "running",
-        "Status": "Running",
+        "Kind": kind,
+        "Status": status,
         "Code": "",
         "Home": str(row.get("HomeName") or "?").strip(),
         "Away": str(row.get("AwayName") or "?").strip(),
@@ -261,6 +266,14 @@ def _row_from_running(row: Dict[str, Any], tz: Any) -> Dict[str, Any]:
     }
 
 
+def _row_from_running(row: Dict[str, Any], tz: Any) -> Dict[str, Any]:
+    return _row_from_current(row, tz, kind="running", status="Running")
+
+
+def _row_from_pending(row: Dict[str, Any], tz: Any) -> Dict[str, Any]:
+    return _row_from_current(row, tz, kind="pending", status="Pending")
+
+
 def normalize_bet_history(
     result: Dict[str, Any],
     cfg: Optional[Dict[str, Any]],
@@ -271,6 +284,8 @@ def normalize_bet_history(
     rows: List[Dict[str, Any]] = []
     for row in result.get("running") or []:
         rows.append(_row_from_running(row, tz))
+    for row in result.get("pending") or []:
+        rows.append(_row_from_pending(row, tz))
     for day, summary_rows in (result.get("summaries") or {}).items():
         for row in summary_rows or []:
             rows.append(_row_from_summary(row, day, tz))
@@ -292,6 +307,7 @@ def history_totals(
     settled = [r for r in rows if r["Kind"] == "settled"]
     rejected = [r for r in rows if r["Kind"] == "rejected"]
     running = [r for r in rows if r["Kind"] == "running"]
+    pending = [r for r in rows if r["Kind"] == "pending"]
     unknown = [r for r in rows if r["Kind"] == "unknown"]
 
     per_day: Dict[str, Dict[str, float]] = defaultdict(
@@ -312,9 +328,11 @@ def history_totals(
     return {
         "settled_pnl": sum(r["Pnl"] for r in settled),
         "running_exposure": sum(r["Stake"] for r in running),
+        "pending_exposure": sum(r["Stake"] for r in pending),
         "settled_count": len(settled),
         "rejected_count": len(rejected),
         "running_count": len(running),
+        "pending_count": len(pending),
         "unknown_count": len(unknown),
         "per_day": dict(per_day),
         "credit": balance.get("credit"),
@@ -407,7 +425,7 @@ def format_bet_history(
     if errors:
         lines.append("⚠️ Unavailable dates: " + ", ".join(sorted(errors.keys())))
     if result.get("running_error"):
-        lines.append("⚠️ Could not read running bets; settled rows only.")
+        lines.append("⚠️ Could not read current bets; settled rows only.")
 
     running = [r for r in rows if r["Kind"] == "running"]
     if running:
@@ -415,11 +433,18 @@ def format_bet_history(
         for index, row in enumerate(running, 1):
             lines.append(_row_line(index, row))
 
+    pending = [r for r in rows if r["Kind"] == "pending"]
+    if pending:
+        pending_total = sum(r["Stake"] for r in pending)
+        lines.append(f"\n⏳ Pending (current) — €{pending_total:.2f}")
+        for index, row in enumerate(pending, 1):
+            lines.append(_row_line(index, row))
+
     days = sorted(
         {r["Date"] for r in rows if r["Date"] is not None},
         reverse=True,
     )
-    if not days and not running:
+    if not days and not running and not pending:
         lines.append("\nNo bets found for this range.")
         return _chunk_lines(lines)
 
@@ -516,15 +541,17 @@ async def fetch_bet_history(
     include_summaries: bool = True,
 ) -> Dict[str, Any]:
     running: List[Dict[str, Any]] = []
+    pending: List[Dict[str, Any]] = []
     running_error: Optional[str] = None
     try:
         payload = await asyncio.to_thread(client_api.get_bets)
         parsed = client_api.parse_running_bets(payload)
-        running = [
-            row
-            for row in parsed
-            if str(row.get("Status") or "").strip().lower() == "running"
-        ]
+        for row in parsed:
+            status = str(row.get("Status") or "").strip().lower()
+            if status == "running":
+                running.append(row)
+            elif status in _PENDING_STATUSES:
+                pending.append(row)
     except Exception as exc:
         running_error = f"{type(exc).__name__}: {exc}"
 
@@ -552,6 +579,7 @@ async def fetch_bet_history(
 
     return {
         "running": running,
+        "pending": pending,
         "summaries": summaries,
         "errors": errors,
         "running_error": running_error,

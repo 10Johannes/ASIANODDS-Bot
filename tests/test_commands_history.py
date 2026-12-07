@@ -7,8 +7,10 @@ import pytest
 
 from telegram_bot import history
 from telegram_bot.commands.accountstatement import handle_accountstatement_command
-from telegram_bot.commands.bethistory import handle_bethistory_command
-from telegram_bot.commands.exportwagers import handle_exportwagers_command
+from telegram_bot.commands.bethistory import (
+    BETHISTORY_ALIASES,
+    handle_bethistory_command,
+)
 
 
 RUNNING = {
@@ -48,6 +50,18 @@ REJECTED = {
     "BetPlacementMessage": "Odd changed to lower price.",
     "BetPlacementReference": "WA-REJ",
     "InternalReferenceNumber": "T-REJ",
+}
+
+PENDING = {
+    "Status": "Pending",
+    "HomeName": "Entella",
+    "AwayName": "Sturm",
+    "BetType": "1",
+    "Bookie": "PIN",
+    "Stake": 10,
+    "Odds": 2.1,
+    "BetPlacementReference": "WA-PEND",
+    "InternalReferenceNumber": "T-PEND",
 }
 
 STATEMENT = {
@@ -117,7 +131,7 @@ class FakeClient:
 
     def get_bets(self):
         self.get_bets_calls += 1
-        return {"Code": 0, "Data": [RUNNING, REJECTED]}
+        return {"Code": 0, "Data": [RUNNING, PENDING, REJECTED]}
 
     def parse_running_bets(self, data):
         return list((data or {}).get("Data") or [])
@@ -161,6 +175,8 @@ def test_bethistory_today_display():
     text = event.text()
     assert "Bet history" in text
     assert "Alverca" in text
+    assert "Pending (current)" in text
+    assert "Entella" in text
     assert "Prachuap" in text
     assert "Won" in text
     assert "Rejected" in text
@@ -181,7 +197,30 @@ def test_bethistory_rejected_filter_excludes_running():
     text = event.text()
     assert "Rejected" in text
     assert "Running (current)" not in text
+    assert "Pending (current)" not in text
     assert "Filter: rejected" in text
+
+
+def test_bethistory_pending_filter_skips_summaries():
+    event = FakeEvent()
+    client = FakeClient()
+    asyncio.run(
+        handle_bethistory_command(
+            event,
+            {"history_timezone": "UTC"},
+            client,
+            None,
+            ["today", "pending"],
+        )
+    )
+
+    text = event.text()
+    assert "Pending (current)" in text
+    assert "Entella" in text
+    assert "Running (current)" not in text
+    assert "Prachuap" not in text
+    assert "Filter: pending" in text
+    assert client.summary_dates == []
 
 
 def test_bethistory_export_excel():
@@ -260,45 +299,22 @@ def test_accountstatement_export_json():
     assert "ready" in event.text().lower()
 
 
-def test_exportwagers_repair_uses_bet_history_service():
+def test_settledbets_alias_runs_settled_history():
     event = FakeEvent()
     client = FakeClient()
     asyncio.run(
-        handle_exportwagers_command(
+        handle_bethistory_command(
             event,
             {"history_timezone": "UTC"},
             client,
-            client,
-            ["today", "settled", "excel"],
+            None,
+            list(BETHISTORY_ALIASES["/settledbets"]),
         )
     )
 
-    # The old implementation passed betlist/from_date/to_date to get_bets(),
-    # which has no such parameters. The fake get_bets() takes no arguments.
-    assert client.get_bets_calls == 1
-    assert client.summary_dates
-    assert len(client.sent) == 1
-    assert client.sent[0]["data"].startswith(b"PK")
-    assert "Failed" not in event.text()
-    assert "ready" in event.text().lower()
-
-
-def test_exportwagers_running_filter_skips_summaries():
-    event = FakeEvent()
-    client = FakeClient()
-    asyncio.run(
-        handle_exportwagers_command(
-            event,
-            {"history_timezone": "UTC"},
-            client,
-            client,
-            ["today", "running", "json"],
-        )
-    )
-
-    assert client.get_bets_calls == 1
-    assert client.summary_dates == []
-    assert len(client.sent) == 1
-    assert b'"Status": "Running"' in client.sent[0]["data"]
-    assert b"Prachuap" not in client.sent[0]["data"]
-    assert b"Alverca" in client.sent[0]["data"]
+    text = event.text()
+    assert "Filter: settled" in text
+    assert "Running (current)" not in text
+    assert "Pending (current)" not in text
+    assert "Prachuap" in text
+    assert len(client.summary_dates) == 30

@@ -59,23 +59,17 @@ BOOL_CASES = [
 
 
 @pytest.mark.parametrize("value,expected", BOOL_CASES)
-def test_force_flags_use_string_aware_coercion(isolated_config, value: Any, expected: bool) -> None:
-    """A hand-edited "false" must not silently force a betting direction."""
+def test_force_outgoing_uses_string_aware_coercion(isolated_config, value: Any, expected: bool) -> None:
+    """A hand-edited "false" must not silently force outgoing placement."""
     isolated_config.write_text(
-        json.dumps({"force_outgoing": value, "force_incoming": value}), encoding="utf-8"
+        json.dumps({"force_outgoing": value}), encoding="utf-8"
     )
     cfg = config_mod.load_config()
     assert cfg["force_outgoing"] is expected
-    assert cfg["force_incoming"] is expected
 
 
-def test_force_flags_are_coerced_independently(isolated_config) -> None:
-    isolated_config.write_text(
-        json.dumps({"force_outgoing": "false", "force_incoming": "yes"}), encoding="utf-8"
-    )
-    cfg = config_mod.load_config()
-    assert cfg["force_outgoing"] is False
-    assert cfg["force_incoming"] is True
+def test_force_incoming_is_removed() -> None:
+    assert "force_incoming" not in config_mod.DEFAULT_CONFIG
 
 
 @pytest.mark.parametrize(

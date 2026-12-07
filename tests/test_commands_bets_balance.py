@@ -10,8 +10,6 @@ import asyncio
 
 from telegram_bot.commands.balance import handle_balance_command
 from telegram_bot.commands.bets import handle_bets_command
-from telegram_bot.commands.nonrunningbets import handle_nonrunningbets_command
-from telegram_bot.commands.settledbets import handle_settledbets_command
 
 
 BET = {
@@ -60,12 +58,6 @@ class FakeClient:
             }
         }
 
-    def get_non_running_bet_list(self):
-        return [BET]
-
-    def get_settled_bet_list(self):
-        return [{**BET, "Status": "Won", "Pnl": 12.5}]
-
 
 def test_balance_command_uses_client_api():
     event = FakeEvent()
@@ -93,24 +85,4 @@ def test_bets_command_recent_when_no_running():
 
     assert len(event.replies) == 1
     assert "Recent Bets" in event.replies[0]
-    assert "Failed" not in event.replies[0]
-
-
-def test_nonrunningbets_command():
-    event = FakeEvent()
-    asyncio.run(handle_nonrunningbets_command(event, {}, FakeClient()))
-
-    assert len(event.replies) == 1
-    assert "Non-Running Bets" in event.replies[0]
-    assert "Hellas Verona" in event.replies[0]
-    assert "Failed" not in event.replies[0]
-
-
-def test_settledbets_command():
-    event = FakeEvent()
-    asyncio.run(handle_settledbets_command(event, {}, FakeClient()))
-
-    assert len(event.replies) == 1
-    assert "Settled Bets" in event.replies[0]
-    assert "Won" in event.replies[0]
     assert "Failed" not in event.replies[0]

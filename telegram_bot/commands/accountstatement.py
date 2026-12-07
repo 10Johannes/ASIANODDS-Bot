@@ -7,11 +7,7 @@ from typing import Any, Dict, List
 from .. import history
 from .history_common import reply_chunks, send_export_file, temp_path
 
-ACCOUNTSTATEMENT_COMMANDS = (
-    "/accountstatement",
-    "/historystatement",
-    "/statement",
-)
+ACCOUNTSTATEMENT_COMMANDS = ("/accountstatement",)
 _OUTPUT_FORMATS = ("excel", "json")
 
 

@@ -7,7 +7,8 @@ from .. import history
 from .history_common import reply_chunks, send_export_file, temp_path
 
 BETHISTORY_COMMANDS = ("/bethistory",)
-_STATUS_FILTERS = ("running", "rejected", "settled")
+BETHISTORY_ALIASES = {"/settledbets": ["30d", "settled"]}
+_STATUS_FILTERS = ("running", "pending", "rejected", "settled")
 _OUTPUT_FORMATS = ("excel", "json")
 
 
@@ -56,7 +57,7 @@ async def handle_bethistory_command(
             cfg,
             from_date,
             to_date,
-            include_summaries=(status_filter != "running"),
+            include_summaries=(status_filter not in ("running", "pending")),
         )
         rows = history.normalize_bet_history(
             result, cfg, status_filter=status_filter

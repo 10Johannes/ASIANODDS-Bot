@@ -32,17 +32,16 @@ from .commands.leagues import LEAGUES_COMMANDS, handle_leagues_command
 from .commands.oddsinfo import ODDS_INFO_COMMANDS, handle_odds_info_command
 from .commands.balance import handle_balance_command
 from .commands.bets import handle_bets_command
-from .commands.bethistory import BETHISTORY_COMMANDS, handle_bethistory_command
+from .commands.bethistory import (
+    BETHISTORY_ALIASES,
+    BETHISTORY_COMMANDS,
+    handle_bethistory_command,
+)
 from .commands.accountstatement import (
     ACCOUNTSTATEMENT_COMMANDS,
     handle_accountstatement_command,
 )
-from .commands.exportwagers import (
-    EXPORTWAGERS_COMMANDS,
-    handle_exportwagers_command,
-)
-from .commands.nonrunningbets import handle_nonrunningbets_command
-from .commands.settledbets import handle_settledbets_command
+from .commands.removed import REMOVED_COMMANDS
 from .config import load_config, save_config, SPORT_ID_FALLBACKS
 from .env import load_env, _normalize_channel_identifier, env_file_path
 from .retry_rules import retry_settings
@@ -1531,8 +1530,7 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
                 add_bet_message(bet_sig, chat, message_id)
             except Exception:
                 pass
-        # If forcing incoming bets and this is incoming, allow processing even if seen
-        forcing_incoming = bool(cfg.get("force_incoming", False)) and not bool(is_outgoing)
+        # If forcing outgoing bets, allow processing even if seen.
         forcing_outgoing = bool(cfg.get("force_outgoing", False)) and bool(is_outgoing)
 
         # Catch-up replays historical messages. Filter those that are no longer
@@ -1542,7 +1540,7 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
             skip_reason = await _catch_up_skip_reason(
                 client_api,
                 bet_info,
-                None if (forcing_incoming or forcing_outgoing) else bet_sig,
+                None if forcing_outgoing else bet_sig,
                 cfg,
             )
             if skip_reason:
@@ -1559,7 +1557,7 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
                 continue
 
         # If this signature has already been processed, skip completely unless forcing
-        if bet_sig and has_bet_signature(bet_sig) and not (forcing_incoming or forcing_outgoing):
+        if bet_sig and has_bet_signature(bet_sig) and not forcing_outgoing:
             _schedule_reaction(
                 chat, message_id, REACTION_PLACED, catch_up=catch_up
             )
@@ -1574,7 +1572,6 @@ async def _process_bet_text(message_text: str, *, cfg: Dict[str, Any], client_ap
 
         # Attach context flags
         bet_info["is_outgoing"] = bool(is_outgoing)
-        bet_info["force_incoming"] = bool(cfg.get("force_incoming", False)) and not bool(is_outgoing)
         bet_info["force_outgoing"] = bool(cfg.get("force_outgoing", False)) and bool(is_outgoing)
 
         # Try immediate resolution first (silent; retry loop will emit combined log line)
@@ -2588,7 +2585,7 @@ async def _submit_and_confirm_placement(
                 resolved,
                 reason=(
                     f"Bet was rejected after trying {len(levels)} price level(s) "
-                    f"({detail}). Check /nonrunningbets."
+                    f"({detail}). Check /bethistory rejected."
                 ),
             )
         )
@@ -2827,7 +2824,7 @@ def _bet_already_placed(client_api: AsianOddsClient, resolved: Dict[str, Any]) -
     """
     Unified duplicate guard for retry/re-take paths: the bet is already placed when it
     appears in running bets OR the prior attempt's placement reference confirms it.
-    force_incoming/outgoing do NOT bypass this check — re-placing a bet that is
+    force_outgoing does NOT bypass this check — re-placing a bet that is
     already on the book (or already confirmed by a prior reference) is never intended.
     """
     try:
@@ -3472,7 +3469,7 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
             return
 
     # Always guard against double-placement: check running bets and the prior
-    # attempt's placement reference. force_incoming/outgoing only bypass the
+    # attempt's placement reference. force_outgoing only bypasses the
     # ingress signature dedup (allowing re-processing of seen tips), NOT this
     # check — re-placing a bet that is already on the book is never intended.
     try:
@@ -3934,6 +3931,10 @@ def run() -> None:
             parts = message_text.split()
             cmd = parts[0].lower()
 
+            if cmd in REMOVED_COMMANDS:
+                await event.reply(REMOVED_COMMANDS[cmd])
+                return
+
             if cmd == "/help":
                 await _reply_help_messages(event)
                 return
@@ -4190,9 +4191,13 @@ def run() -> None:
                 await handle_bets_command(event, cfg, client_api)
                 return
 
-            elif cmd in BETHISTORY_COMMANDS:
+            elif cmd in BETHISTORY_COMMANDS or cmd in BETHISTORY_ALIASES:
                 await handle_bethistory_command(
-                    event, cfg, client_api, client, parts[1:]
+                    event,
+                    cfg,
+                    client_api,
+                    client,
+                    BETHISTORY_ALIASES.get(cmd, parts[1:]),
                 )
                 return
 
@@ -4237,22 +4242,8 @@ def run() -> None:
                 await event.reply("\n".join(lines), parse_mode="markdown")
                 return
 
-            elif cmd == "/nonrunningbets":
-                await handle_nonrunningbets_command(event, cfg, client_api)
-                return
-
-            elif cmd == "/settledbets":
-                await handle_settledbets_command(event, cfg, client_api)
-                return
-
             elif cmd in ACCOUNTSTATEMENT_COMMANDS:
                 await handle_accountstatement_command(
-                    event, cfg, client_api, client, parts[1:]
-                )
-                return
-
-            elif cmd in EXPORTWAGERS_COMMANDS:
-                await handle_exportwagers_command(
                     event, cfg, client_api, client, parts[1:]
                 )
                 return
@@ -4325,20 +4316,6 @@ def run() -> None:
                     spawn=spawn_background,
                     claim=_claim_retake,
                 )
-                return
-
-            elif cmd == "/forceincoming" and len(parts) > 1:
-                choice = parts[1].lower()
-                if choice in ["on", "true", "1", "yes"]:
-                    cfg["force_incoming"] = True
-                    save_config(cfg)
-                    await event.reply("✅ Force placing incoming bet messages is now ON\n⚠️ Ingress dedup is bypassed, but duplicate/running-bet checks still apply (balance checks remain).")
-                elif choice in ["off", "false", "0", "no"]:
-                    cfg["force_incoming"] = False
-                    save_config(cfg)
-                    await event.reply("✅ Force placing incoming bet messages is now OFF")
-                else:
-                    await event.reply("⚠️ Usage: /forceincoming <on|off>")
                 return
 
             elif cmd == "/tipsterraise" and len(parts) >= 3:
@@ -5068,79 +5045,142 @@ def _chunk_telegram_text(text: str, max_len: int = _TELEGRAM_HELP_CHUNK_SIZE) ->
     return chunks
 
 
+_HELP_LAYOUT = [
+    {
+        "title": "📊 Account & History",
+        "rows": [
+            ("`/help`", "Show this help"),
+            ("`/balance`", "Balance, outstanding and P&L"),
+            ("`/bets`", "Running bets, or recent when none"),
+            (
+                "`/bethistory` [range] [filter]",
+                "History with P&L; export with "
+                "`/bethistory export excel|json [range] [filter]`",
+            ),
+            (
+                "`/accountstatement` [range] [bookies]",
+                "Transactions; export with "
+                "`/accountstatement export excel|json [range]`",
+            ),
+            ("`/metrics`", "Request/latency and placement metrics"),
+            ("`/queuestatus`", "Queue size and maintenance state"),
+            ("`/showconfig`", "Current configuration"),
+        ],
+    },
+    {
+        "title": "💰 Betting Settings",
+        "rows": [
+            ("`/stake` <value>", "Base stake"),
+            ("`/minstake` `/maxstake` <value>", "Stake limits"),
+            ("`/minunit` `/maxunit` <value>", "Unit limits"),
+            (
+                "`/sports` <tennis|soccer|football|basketball|rugby|rugbyunion|both|all>",
+                "Allowed sports",
+            ),
+            ("`/leagues` <sport> [filter]", "List leagues"),
+            (
+                "`/bettype` <prematch|live|both>",
+                "Global preference; per-sport with "
+                "`/bettype <sport> <prematch|live|both|clear>`; "
+                "`/bettype list`",
+            ),
+            ("`/odds` <tolerance>", "Odds tolerance (e.g. 0.05)"),
+            ("`/minglobalodds` [value]", "Global minimum odds (0 = off)"),
+        ],
+    },
+    {
+        "title": "📡 Channels",
+        "rows": [
+            ("`/setchannel` [channel|none]", "Main channel (listen + log)"),
+            ("`/setforwarder` [channels|none]", "Forwarder channel(s)"),
+            ("`/setlistener` [channels|none]", "Extra listener channel(s)"),
+            ("`/showchannels`", "Show channel configuration"),
+            (
+                "`/channelstake` <channel> <base|min|max|minunit|maxunit> <value>",
+                "Per-channel stake override",
+            ),
+            ("`/channelstakelist`", "List channel stake overrides"),
+            ("`/channelstakeremove` <channel>", "Remove a stake override"),
+            ("`/channelodds` <channel> <tolerance>", "Per-channel odds tolerance"),
+            ("`/channeloddslist`", "List channel odds overrides"),
+            ("`/channeloddsremove` <channel>", "Remove an odds override"),
+            ("`/channelforward` <channel> <all|bet>", "Per-channel forwarding"),
+            ("`/channelforwardlist`", "List channel forwarding rules"),
+            ("`/channelforwardremove` <channel>", "Remove a forwarding rule"),
+        ],
+    },
+    {
+        "title": "🎯 Tipsters & System",
+        "rows": [
+            (
+                "`/tipsterstake` <tipster> <base|min|max|minunit|maxunit> <value>",
+                "Tipster stake override",
+            ),
+            ("`/tipsterraise` <tipster> <on|off>", "Raise short stake to bookie minimum"),
+            ("`/tipsterodds` <tipster> <tolerance>", "Tipster odds tolerance"),
+            ("`/tipsteroddslist`", "List tipster odds overrides"),
+            ("`/tipsteroddsremove` <tipster>", "Remove an odds override"),
+            ("`/tipsterlist`", "List configured tipsters"),
+            ("`/tipsterremove` <tipster>", "Remove a tipster"),
+            ("`/forceoutgoing` <on|off>", "Process outgoing tips (bypasses ingress dedup)"),
+            ("`/catchup` <on|off>", "Catch-up on startup"),
+            ("`/catchuplimit` <n>", "Catch-up scan limit"),
+            (
+                "`/retry` [live|prematch|default] <attempts> <minutes> "
+                "[quick_attempts] [quick_delay_seconds]",
+                "Resolve retry rules",
+            ),
+            (
+                "`/betretry` [live|prematch|default] <attempts> <minutes> "
+                "[quick_attempts] [quick_delay_seconds]",
+                "Placement retry rules",
+            ),
+            ("`/retryrules` [live|prematch|default]", "Show effective retry rules"),
+            ("`/retake` [message_id|all]", "Retake tips marked with the retake reaction"),
+            ("`/restart`", "Restart bot"),
+        ],
+    },
+    {
+        "title": "📝 Notes",
+        "rows": [],
+        "notes": [
+            "• `/settledbets` is an alias for `/bethistory 30d settled`.",
+            "• `/league` is an alias for `/leagues`.",
+            "• Dates accept `MM/DD/YYYY` or `YYYY-MM-DD`; history uses "
+            "`history_timezone` (default `UTC`).",
+            "• Running bets show as `Running (current)`; pending bets show as "
+            "`Pending (current)` in historical ranges.",
+            "• History exports cover up to 30 days; statements up to 90 days.",
+            "• `/forceoutgoing` bypasses ingress dedup for outgoing tips only.",
+            "• `/retry` and `/betretry` can re-enable retries; they are currently disabled.",
+            "• `/setchannel`, `/setforwarder`, `/setlistener`, `/catchup` and "
+            "`/catchuplimit` write `.env` and require a bot restart to take effect.",
+        ],
+    },
+]
+
+
 def _help_sections() -> list[str]:
-    return [
-        (
-            "🤖 *Help / Commands* (1/3)\n\n"
-            "🧰 *General Management:*\n"
-            "❓ `/help` — Display this help message again\n"
-            "💰 `/balance` — Show current AsianOdds account balance\n"
-            "📈 `/metrics` — Request/latency counters, event-loop stall, placement p50/p95\n"
-            "📋 `/bets` — Show running/pending bets\n"
-            "📥 `/queuestatus` — Bet queue size and maintenance pause state\n"
-            "📋 `/nonrunningbets` — All non-running bets (pending/rejected/settled)\n"
-            "✅ `/settledbets` — Settled only (Won/Lost/Void)\n"
-            "📋 `/showconfig` — Current configuration\n"
-            "📊 `/exportwagers [days|dates] [running|settled|all|rejected] [excel|json]` — Wager export (default 7d, max 30d)\n"
-            "📒 `/bethistory [today|yesterday|7d|dates] [running|rejected|settled]` — Bet history with P&L\n"
-            "📒 `/bethistory export excel|json [range|filter]` — Export bet history\n"
-            "📒 `/accountstatement [7d|dates] [bookies]` — Account transactions (alias: `/historystatement`)\n"
-            "📒 `/accountstatement export excel|json [range]` — Export account statement\n\n"
-            "💰 *Betting Settings:*\n"
-            "💶 `/stake <value>` — Base stake (min €5)\n"
-            "📉 `/minstake` `/maxstake` — Stake limits\n"
-            "🔹 `/minunit` `/maxunit` — Unit limits\n"
-            "⚽ `/sports <tennis|soccer|football|basketball|rugby|rugbyunion|both|all>`\n"
-            "🏟️ `/leagues <sport> [filter]` — List leagues\n"
-            "🎲 `/bettype <prematch|live|both>` — Global pre-match vs live\n"
-            "🎲 `/bettype <sport> <prematch|live|both|clear>` — Per-sport bet type\n"
-            "🎲 `/bettype list` — Show bet type preferences\n"
-            "🎯 `/odds <tolerance>` — Odds tolerance (e.g. 0.05)\n"
-            "📊 `/minglobalodds [value]` — Global min odds (0 = off)"
-        ),
-        (
-            "🤖 *Help / Commands* (2/3)\n\n"
-            "📡 *Channel Management:*\n"
-            "📢 `/setchannel [channel|none]` — Main channel (listen + log)\n"
-            "📤 `/setforwarder [channels|none]` — Forwarder channel(s)\n"
-            "👂 `/setlistener [channels|none]` — Extra listener channel(s)\n"
-            "📡 `/showchannels` — Show channel config\n\n"
-            "🏷️ *Channel Overrides & Forwarding:*\n"
-            "💰 `/channelstake <channel> <base|min|max|minunit|maxunit> <value>`\n"
-            "📋 `/channelstakelist` — List channel stake overrides\n"
-            "🗑️ `/channelstakeremove <channel>`\n"
-            "🎯 `/channelodds <channel> <tolerance>`\n"
-            "📋 `/channeloddslist` — List channel odds overrides\n"
-            "🗑️ `/channeloddsremove <channel>`\n"
-            "📤 `/channelforward <channel> <all|bet>`\n"
-            "📋 `/channelforwardlist`\n"
-            "🗑️ `/channelforwardremove <channel>`"
-        ),
-        (
-            "🤖 *Help / Commands* (3/3)\n\n"
-            "🎯 *Tipster Management:*\n"
-            "💰 `/tipsterstake <tipster> <base|min|max|minunit|maxunit> <value>`\n"
-            "`/tipsterraise <tipster> <on|off>` — Toggle raising to bookie minimum\n"
-            "🎯 `/tipsterodds <tipster> <tolerance>`\n"
-            "📋 `/tipsteroddslist` — List tipster odds overrides\n"
-            "🗑️ `/tipsteroddsremove <tipster>`\n"
-            "📋 `/tipsterlist` — List tipsters\n"
-            "🗑️ `/tipsterremove <tipster>`\n\n"
-            "🛠️ *System Management:*\n"
-            "✉️ `/forceoutgoing <on|off>` — Place outgoing tips\n"
-            "🚨 `/forceincoming <on|off>` — Place incoming (skip duplicate check)\n"
-            "⏪ `/catchup <on|off>` — Catch-up on startup\n"
-            "🔢 `/catchuplimit <n>` — Catch-up scan limit\n"
-            "🔁 `/retry [live|prematch|default] <attempts> <minutes> [quick_attempts] [quick_delay_seconds]` — Resolve retry\n"
-            "🔄 `/betretry [live|prematch|default] <attempts> <minutes> [quick_attempts] [quick_delay_seconds]` — Placement retry\n"
-            "📋 `/retryrules [live|prematch|default]` — Show effective retry rules\n"
-            "`/retake [message_id|all]` — Retake tips marked with the retake reaction\n"
-            "🔄 `/restart` — Restart bot\n\n"
-            "_Tip: adjust settings anytime to fine-tune your strategy._\n"
-            "_Note: `/setchannel`, `/setforwarder`, `/setlistener`, `/catchup` and "
-            "`/catchuplimit` write `.env` and require a bot restart to take effect._"
-        ),
-    ]
+    total = len(_HELP_LAYOUT)
+    sections: list[str] = []
+    for index, section in enumerate(_HELP_LAYOUT, 1):
+        lines = [
+            f"🤖 *Help / Commands* ({index}/{total})",
+            "",
+            f"*{section['title']}*",
+        ]
+        for command, description in section.get("rows") or []:
+            line = str(command)
+            if description:
+                line += f" — {description}"
+            lines.append(line)
+        notes = section.get("notes") or []
+        if notes:
+            lines.append("")
+            lines.extend(str(note) for note in notes)
+        sections.append("\n".join(lines))
+    return sections
+
 
 
 def get_help_messages() -> list[str]:

@@ -5,7 +5,7 @@ import json
 import socket
 import threading
 import time
-from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 import re
 import requests
 from requests.adapters import HTTPAdapter
@@ -1375,14 +1375,6 @@ class AsianOddsClient:
         with self._bets_cache_lock:
             self._bets_cache.clear()
     
-    def get_non_running_bet_list(self) -> List[Dict[str, Any]]:
-        """Parsed list from GetNonRunningBets."""
-        return self.parse_running_bets(self.get_non_running_bets())
-
-    def get_settled_bet_list(self) -> List[Dict[str, Any]]:
-        """Non-running bets with a final result (Won / Lost / Void, etc.)."""
-        return filter_bets_by_status(self.get_non_running_bet_list(), settled_only=True)
-    
     def get_bet_by_reference(self, reference: str) -> Dict[str, Any]:
         """Get bet details by placement reference."""
         self.ensure_authenticated()
@@ -1627,62 +1619,6 @@ class AsianOddsClient:
         return data
 
 
-# Final results from GetNonRunningBets (excludes Pending, Rejected, Cancelled).
-SETTLED_BET_STATUSES = frozenset(
-    {
-        "won",
-        "lost",
-        "void",
-        "settled",
-        "half won",
-        "half lost",
-        "half-won",
-        "half-lost",
-    }
-)
-
-NON_RESULT_BET_STATUSES = frozenset(
-    {
-        "pending",
-        "rejected",
-        "cancelled",
-        "running",
-    }
-)
-
-
-def filter_bets_by_status(
-    bets: List[Dict[str, Any]],
-    *,
-    settled_only: bool = False,
-    statuses: Optional[Iterable[str]] = None,
-    exclude_statuses: Optional[Iterable[str]] = None,
-) -> List[Dict[str, Any]]:
-    """Filter bet rows by Status (case-insensitive)."""
-    if statuses is not None:
-        allowed = {str(s).strip().lower() for s in statuses if str(s).strip()}
-    elif settled_only:
-        allowed = SETTLED_BET_STATUSES
-    else:
-        allowed = None
-
-    excluded = {str(s).strip().lower() for s in (exclude_statuses or ()) if str(s).strip()}
-    if settled_only and not excluded:
-        excluded = NON_RESULT_BET_STATUSES
-
-    out: List[Dict[str, Any]] = []
-    for bet in bets:
-        if not isinstance(bet, dict):
-            continue
-        status = str(bet.get("Status") or "").strip().lower()
-        if allowed is not None and status not in allowed:
-            continue
-        if status in excluded:
-            continue
-        out.append(bet)
-    return out
-
-
 def parse_account_summary_fields(result: Any) -> Dict[str, float | str]:
     """
     Normalize GetAccountSummary Result fields.
@@ -1709,17 +1645,6 @@ def parse_account_summary_fields(result: Any) -> Dict[str, float | str]:
         "today_pnl": _num("TodayPnL", "TodayPL"),
         "yesterday_pnl": _num("YesterdayPnL", "YesterdayPL"),
     }
-
-
-def format_history_statement_date(dt: Any) -> str:
-    """Format a date for GetHistoryStatement query params (mm/dd/yyyy)."""
-    from datetime import date, datetime
-
-    if isinstance(dt, datetime):
-        return dt.strftime("%m/%d/%Y")
-    if isinstance(dt, date):
-        return dt.strftime("%m/%d/%Y")
-    return str(dt).strip()
 
 
 def _parse_statement_amount(value: Any) -> float:

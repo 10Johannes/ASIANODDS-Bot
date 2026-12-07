@@ -120,5 +120,5 @@ def test_retryrules_shows_effective_values_and_sources(isolated_config) -> None:
 def test_dispatch_and_help_are_wired() -> None:
     src = (ROOT / "telegram_bot" / "telegram_bot.py").read_text(encoding="utf-8")
     assert "elif cmd in RETRY_COMMANDS:" in src
-    assert "/retryrules [live|prematch|default]" in src
+    assert "`/retryrules` [live|prematch|default]" in src
     assert 'cmd == "/retry" and len(parts) >= 3' not in src

@@ -139,7 +139,12 @@ The bot responds to commands sent in the configured Telegram channel:
 - `/help` - Show help message with all available commands
 - `/showconfig` - Display current configuration
 - `/balance` - Show current AsianOdds account balance
-- `/exportwagers [days]` - Send an export of wager history (defaults to the last 7 days, max 30)
+- `/bets` - Quick view of running bets, or recent bets when none are running
+- `/bethistory [today|yesterday|Nd|date date] [running|pending|rejected|settled]` - Bet history with per-day P&L
+- `/bethistory export excel|json [range] [filter]` - Export bet history (max 30 days)
+- `/accountstatement [7d|date date] [bookies]` - Account transaction statement
+- `/accountstatement export excel|json [range]` - Export account statement (max 90 days)
+- `/settledbets` - Alias for `/bethistory 30d settled`
 - `/restart` - Restart the bot
 
 ### Stake Management
