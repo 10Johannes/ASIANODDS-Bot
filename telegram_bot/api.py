@@ -38,7 +38,16 @@ def _raise_if_maintenance_response(data: Dict[str, Any], endpoint: str) -> None:
 
 
 def _build_http_session() -> requests.Session:
-    """HTTP session with retries for transient connection/DNS failures."""
+    """HTTP session with retries for safe (read-only) requests only.
+
+    ``POST`` is deliberately **not** retried by the transport. A PlaceBet whose
+    response is lost can still have been accepted by the bookmaker; re-sending
+    the identical body (same ``PlaceBetId``) creates a second ticket under the
+    same ``BetPlacementReference``. That is exactly the observed double-bet
+    shape: two tickets 6-9 seconds apart sharing one reference. Read-only GETs
+    are safe to retry; every POST either has its own bounded retry loop (login)
+    or is sent one-shot (PlaceBet, GetPlacementInfo).
+    """
     session = requests.Session()
     retry = Retry(
         total=5,
@@ -46,7 +55,7 @@ def _build_http_session() -> requests.Session:
         read=3,
         backoff_factor=1.5,
         status_forcelist=(429, 502, 503, 504),
-        allowed_methods=frozenset(["GET", "POST"]),
+        allowed_methods=frozenset(["GET"]),
         raise_on_status=False,
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=10, pool_maxsize=10)
@@ -1202,15 +1211,52 @@ class AsianOddsClient:
         }
         if place_bet_id_value:
             body["PlaceBetId"] = place_bet_id_value
-        
-        resp = self._post(
-            url,
-            json=body,
-            headers=self._get_headers(),
-            timeout=60,
-        )
+
+        # PlaceBet is money-moving and therefore NEVER retried at the transport
+        # layer. The shared session's Retry adapter used to retry POST on a read
+        # timeout / 429 / 502, which silently sent the same PlaceBetId again and
+        # produced two tickets under one BetPlacementReference. A one-shot POST
+        # keeps the "at most one PlaceBet request per attempt" invariant: any
+        # ambiguous transport failure surfaces to the caller, which stops instead
+        # of re-sending (see telegram_bot._place_bet_immediately).
+        #
+        # A 401/403 is the one safe re-send: the server rejected the request
+        # before processing it, so retrying after a fresh login cannot double-
+        # place. Mirrors get_placement_info's auth retry.
+        auth_retried = False
+        endpoint = endpoint_of(url)
+        while True:
+            started = time.perf_counter()
+            try:
+                resp = self._one_shot_session.post(
+                    url,
+                    json=body,
+                    headers=self._get_headers(),
+                    timeout=(15, 60),
+                )
+            except requests.exceptions.RequestException as exc:
+                record_request(
+                    endpoint,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                    bytes_out=_estimate_body_bytes({"json": body}),
+                    ok=False,
+                )
+                raise _wrap_network_error(exc) from exc
+            record_request(
+                endpoint,
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                bytes_in=_response_size(resp),
+                bytes_out=_estimate_body_bytes({"json": body}),
+                ok=resp.status_code < 400,
+            )
+            if resp.status_code in (401, 403) and not auth_retried:
+                auth_retried = True
+                self.relogin()
+                continue
+            break
+
         resp.raise_for_status()
-        
+
         data = self._parse_response(resp, "PlaceBet")
         self._update_activity()
         

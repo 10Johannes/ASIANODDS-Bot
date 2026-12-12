@@ -55,6 +55,11 @@ NETWORK_METHODS = {"request", "get", "post", "put", "patch", "delete", "head"}
 ALLOWED_CHOKE_POINTS = {
     ("api.py", "_request"),
     ("api.py", "get_placement_info"),
+    # PlaceBet sends its one-shot POST on `_one_shot_session` (no transport
+    # retries) and records the request itself, exactly like GetPlacementInfo.
+    # Re-sending a PlaceBet after a lost response is what created duplicate
+    # tickets under one placement reference, so this path must stay explicit.
+    ("api.py", "place_bet"),
     # Session construction, not a call: `_build_http_session` calls the
     # requests.Session *constructor*. Listed so the matcher can tell the two
     # apart rather than needing a special case.

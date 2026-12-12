@@ -528,6 +528,93 @@ class TestImmediateAmbiguousSubmit:
         assert len(run.place_calls) == 1
         assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "unknown_timeout"
 
+    def test_consumed_place_bet_id_is_not_resent_with_a_fresh_id(self, monkeypatch):
+        """A duplicate-id error means the book already has that exact request.
+
+        Re-sending under a freshly minted id (the old behaviour) can create a
+        second ticket while the first one is still landing. The guard may claim
+        the ticket; if it cannot, the placement must stop ambiguous.
+        """
+        run = ImmediateRun(monkeypatch, credit=1000.0)
+
+        def raise_duplicate_id(client, bet_info):
+            run.place_calls.append(dict(bet_info))
+            raise RuntimeError(
+                "DUPLICATE_UNIQUE_REQUEST_ID: PlaceBetId already consumed"
+            )
+
+        monkeypatch.setattr(tb, "place_bet", raise_duplicate_id)
+        run.run(
+            _resolved(stake=5.0),
+            _cfg(quick_place_retry_attempts=1, quick_place_retry_delay_seconds=0.0),
+        )
+
+        assert len(run.place_calls) == 1
+        assert state_mod.get_placement_outcome(CHAT, MSG_ID) == "unknown_timeout"
+        text = "\n".join(run.sink)
+        assert "already consumed" in text
+        assert "not re-sending" in text
+
+
+class TestQuickRetryCannotDoublePlace:
+    def test_rejection_without_reference_blocks_quick_retry(self, monkeypatch):
+        """A definitive rejection is not proof that no ticket exists.
+
+        The first PlaceBet may be accepted a few seconds later even though the
+        response said Rejected. When no reference came back, the old guard
+        answered CLEAR immediately and the quick retry produced a second ticket
+        5 seconds later. A missing reference after an attempt must fail closed.
+        """
+        sink: List[str] = []
+        place_calls: List[Dict[str, Any]] = []
+
+        async def fake_log(message: str) -> None:
+            sink.append(str(message))
+
+        def fake_place(client, bet_info):
+            place_calls.append(dict(bet_info))
+            # Explicit rejection with no placement reference.
+            return {"Code": -1, "Result": {"PlacementData": None}}
+
+        async def fake_refresh(client_api, bet_info, cfg, **_kwargs) -> bool:
+            return True
+
+        async def fake_confirm(*args, **kwargs) -> bool:
+            raise AssertionError("a rejected attempt must not reach confirmation")
+
+        monkeypatch.setattr(tb, "log_message", fake_log)
+        monkeypatch.setattr(tb, "place_bet", fake_place)
+        monkeypatch.setattr(tb, "_refresh_line_before_retry", fake_refresh)
+        monkeypatch.setattr(tb, "_confirm_and_finalize_placement", fake_confirm)
+        monkeypatch.setattr(
+            tb,
+            "is_duplicate_running_bet",
+            lambda client, resolved: GuardResult.CLEAR,
+        )
+        monkeypatch.setattr(tb, "verify_resolved_players", lambda resolved: None)
+        monkeypatch.setattr(tb, "_schedule_reaction", lambda *a, **k: None)
+
+        cfg = _cfg(
+            quick_place_retry_attempts=2,
+            quick_place_retry_delay_seconds=0.0,
+            place_retry_on_rejection=True,
+            fail_closed_on_unknown_guard=True,
+        )
+        asyncio.run(
+            tb._place_bet_immediately(
+                _BalanceClient(1000.0),
+                _resolved(stake=5.0),
+                cfg,
+                CHAT,
+                MSG_ID,
+            )
+        )
+
+        assert len(place_calls) == 1
+        text = "\n".join(sink)
+        assert "inconclusive" in text
+        assert "fail-closed" in text
+
 
 class TestDefinitiveRejection:
     def test_empty_zero_code_is_not_definitive(self):

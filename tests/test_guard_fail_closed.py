@@ -237,6 +237,16 @@ class TestLastAttemptGuardTriState:
         """Section 3.5 will revisit the no-reference case; 3.2 keeps it scoped."""
         assert tb._last_attempt_already_placed(_RefClient(), {}) is GuardResult.CLEAR
 
+    def test_attempted_without_reference_is_unknown(self):
+        """A PlaceBet that left the process but returned no reference is UNKNOWN.
+
+        This is the gap behind the 7-second duplicates: a rejected response can
+        carry no reference, and treating that as CLEAR let the quick retry
+        re-send while the first ticket was still flipping to Running.
+        """
+        resolved = {"_placement_attempted": True}
+        assert tb._last_attempt_already_placed(_RefClient(), resolved) is GuardResult.UNKNOWN
+
     def test_confirmed_running_reference_is_duplicate(self):
         ref = _RefClient((0, {"Status": "ACCEPTED"}))
         assert tb._last_attempt_already_placed(ref, _resolved_with_ref()) is GuardResult.DUPLICATE

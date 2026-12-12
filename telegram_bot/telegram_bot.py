@@ -2468,6 +2468,7 @@ async def _submit_and_confirm_placement(
                 continue
 
         try:
+            _mark_placement_attempt(resolved)
             result = await asyncio.to_thread(place_bet, client_api, resolved)
             _store_placement_reference(resolved, result)
         except Exception as exc:
@@ -2707,6 +2708,17 @@ def _renew_unique_request_id(bet_info: Dict[str, Any]) -> None:
     bet_info["uuid"] = str(uuid.uuid4())
 
 
+def _mark_placement_attempt(resolved: Dict[str, Any]) -> None:
+    """Record that a PlaceBet request left the process (before awaiting it).
+
+    Set *before* the call, so a transport timeout -- where no response and no
+    reference ever arrive -- is still known to be an attempt. Without this flag
+    a missing reference was indistinguishable from "nothing has been tried yet",
+    and a quick retry could re-send while the first ticket was still landing.
+    """
+    resolved["_placement_attempted"] = True
+
+
 def _store_placement_reference(resolved: Dict[str, Any], result: Optional[Dict[str, Any]]) -> None:
     """Remember the BetPlacementReference of the latest PlaceBet attempt (used to avoid re-placing).
 
@@ -2790,11 +2802,15 @@ def _last_attempt_already_placed(client_api: AsianOddsClient, resolved: Dict[str
     """
     ref = resolved.get("_last_placement_reference")
     if not ref:
-        # No prior attempt's reference to check. This is reached by the
-        # pre-placement double-place guard, where "no reference" genuinely means
-        # "nothing attempted yet", so it stays CLEAR. The timeout branch (the one
-        # path where an attempt definitely happened) handles the missing
-        # reference itself and maps it to UNKNOWN (F40).
+        # No prior attempt's reference to check. Before any submission this
+        # genuinely means CLEAR -- nothing was attempted, so nothing can
+        # duplicate. AFTER a submission, a missing reference is UNKNOWN (F40):
+        # the request may have landed and simply not returned a reference (a
+        # rejected response often carries none). Treating that as CLEAR let the
+        # quick retry re-send ~5s later while the rejected ticket flipped to
+        # Running, producing two tickets under one placement reference.
+        if resolved.get("_placement_attempted"):
+            return GuardResult.UNKNOWN
         return GuardResult.CLEAR
 
     status = _reference_status(client_api, ref)
@@ -3607,31 +3623,40 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
         ambiguous_submit = False
         definitive_rejection_result: Optional[Dict[str, Any]] = None
         try:
+            _mark_placement_attempt(resolved)
             result = await asyncio.to_thread(place_bet, client_api, resolved)
             _store_placement_reference(resolved, result)
         except Exception as exc:
             first_reason = _extract_failure_reason(exc=exc)
-            # If the first call reached the API but id was already consumed, retry immediately with a fresh id.
             if _is_duplicate_unique_request_reason(first_reason):
+                # A consumed PlaceBetId means the book already received this
+                # exact request. The old code answered that by minting a fresh
+                # id and sending again, which is how one tip became two tickets
+                # when the first response was lost. Let the guard claim the
+                # ticket if it can see it; otherwise stop ambiguous rather than
+                # gamble on a second placement.
                 if await _stop_if_already_placed(
                     client_api, resolved, cfg, chat, message_id,
                     note="duplicate request id check", action="skipping re-take",
                 ):
                     return
-                try:
-                    _renew_unique_request_id(resolved)
-                    result = await asyncio.to_thread(place_bet, client_api, resolved)
-                    _store_placement_reference(resolved, result)
-                except Exception as dup_exc:
-                    first_reason = _extract_failure_reason(exc=dup_exc)
-                    result = None
-                    # The fresh id may also have reached the book.
-                    ambiguous_submit = True
-            else:
-                # Any non-duplicate-id exception is ambiguous. A timeout is the
-                # obvious case, but a generic API error can also happen after the
-                # book accepted the request.
-                ambiguous_submit = True
+                await log_message(
+                    "PlaceBet id was already consumed but no ticket is visible; "
+                    "not re-sending (the book may already have it). Check "
+                    "GetBets before any retry."
+                )
+                _finalize_placement_outcome(
+                    resolved,
+                    chat,
+                    message_id,
+                    PlacementOutcomeReason.UNKNOWN_TIMEOUT,
+                    detail=first_reason,
+                )
+                return
+            # Any non-duplicate-id exception is ambiguous. A timeout is the
+            # obvious case, but a generic API error can also happen after the
+            # book accepted the request.
+            ambiguous_submit = True
 
         if ambiguous_submit:
             await log_message(
@@ -3692,6 +3717,7 @@ async def _place_bet_immediately(client_api: AsianOddsClient, resolved: Dict[str
                     return
                 try:
                     _renew_unique_request_id(resolved)
+                    _mark_placement_attempt(resolved)
                     result = await asyncio.to_thread(place_bet, client_api, resolved)
                     _store_placement_reference(resolved, result)
                     if is_bet_submitted_ao(result):

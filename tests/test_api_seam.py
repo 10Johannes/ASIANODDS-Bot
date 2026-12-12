@@ -216,6 +216,57 @@ class TestNoNetworkAccess:
         body = placed["kwargs"].get("json") or {}
         assert body.get("PlaceBetId") == "attempt-1" or body.get("placeBetId") == "attempt-1"
 
+    def test_place_bet_uses_the_one_shot_session_exactly_once(self) -> None:
+        """Money-moving POST must not be retried at the transport layer.
+
+        Two tickets sharing one ``BetPlacementReference`` are the signature of a
+        single PlaceBet request being re-sent after its response was lost. Pin
+        the request to the non-retrying session and prove it is sent once.
+        """
+        primary = FakeSession()
+        one_shot = FakeSession().route("PlaceBet", accepted_bet())
+        client = AsianOddsClient(
+            username="u",
+            password="p",
+            session=primary,
+            one_shot_session=one_shot,
+        )
+        client._ao_token = "t"
+        client._ao_key = "k"
+        client._service_url = "https://fake.local/api"
+        client._is_registered = True
+        client._last_activity = float("inf")
+
+        client.place_bet(
+            game_id=1,
+            game_type="H",
+            is_full_time=1,
+            market_type_id=0,
+            odds_name="HomeOdds",
+            sports_type=1,
+            bookie_odds="ISN:-0.84",
+            amount=5.0,
+            place_bet_id="attempt-1",
+        )
+
+        assert primary.calls_to("PlaceBet") == []
+        assert len(one_shot.calls_to("PlaceBet")) == 1
+
+    def test_shared_session_never_retries_post(self) -> None:
+        """A lost PlaceBet response must surface, never be silently re-sent.
+
+        urllib3 retries POST when it is in ``Retry.allowed_methods``. That used
+        to apply to PlaceBet and produced duplicate tickets under one placement
+        reference. Read-only GET retries remain enabled.
+        """
+        from telegram_bot.api import _build_http_session
+
+        session = _build_http_session()
+        adapter = session.get_adapter("https://fake.local/api")
+        allowed = adapter.max_retries.allowed_methods
+        assert "GET" in allowed
+        assert "POST" not in allowed
+
 
 class TestMetricsAreMeasurable:
     def test_request_count_per_call_is_recorded(self, authenticated: AsianOddsClient) -> None:

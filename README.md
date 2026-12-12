@@ -331,7 +331,7 @@ default values are in the versioned `config.example.json`.
 - `quick_retry_attempts` / `quick_retry_delay_seconds`: Fast resolution/odds retries
 - `place_result_retry_attempts`: Number of retry attempts for bet placement
 - `place_result_retry_interval_minutes`: Minutes between bet placement retries
-- `quick_place_retry_attempts` / `quick_place_retry_delay_seconds`: Fast placement retries
+- `quick_place_retry_attempts` / `quick_place_retry_delay_seconds`: Fast placement retries after an explicit rejection. A retry is refused whenever the previous attempt might have landed (missing/unknown placement reference), so these cannot create a duplicate ticket. `0` disables them.
 - `retry_by_class`: Partial `live` / `prematch` overrides for the eight timing
   keys above. Missing keys fall back to the legacy global keys. There is no
   `default` child; global keys are the default bucket. Example:
@@ -344,8 +344,10 @@ default values are in the versioned `config.example.json`.
   ```
 
   `place_confirm_poll_seconds`, `place_confirm_max_wait_seconds`,
-  `place_retry_on_rejection`, the confidence ladder, and HTTP/auth retries stay
-  global.
+  `place_retry_on_rejection`, the confidence ladder, and auth retries stay
+  global. Transport-level retries apply to read-only GET requests only:
+  PlaceBet is sent once and is never re-sent by the HTTP layer, because a lost
+  response can still mean the bookmaker accepted the ticket.
 - `tipster_settings`: Tipster-specific configurations
 - `channel_settings`: Per-channel overrides for stake settings
 - `auto_restart_enabled`: Opt-in daily restart (default `false`). When enabled, the bot disconnects at the configured time, lets in-flight bets finish within `bet_queue_shutdown_grace_seconds`, flushes state, and exits with code `2`.
