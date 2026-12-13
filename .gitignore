@@ -22,6 +22,11 @@ state.json.tmp
 state.json.bak
 config.json.bak
 
+# Rotating bot logs (log_to_file=true) and their backups. Runtime output, not
+# source; tracked copies would grow every session and leak bet/account detail.
+*.log
+*.log.*
+
 # F44 (plan 5.3): config.json is local operator runtime state, not
 # configuration. ~30 command handlers rewrite the whole document on every
 # change, so a tracked copy makes the working tree permanently dirty and mixes

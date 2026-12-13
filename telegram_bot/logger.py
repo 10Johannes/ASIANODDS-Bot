@@ -59,6 +59,25 @@ DEFAULT_LOG_FILE = "bot2bet.log"
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
+def _clear_installed_handlers() -> None:
+    """Remove and close every handler ``setup_logging`` installed.
+
+    The rotating handler is attached to *both* the root logger (so other
+    modules' records reach the file) and this module's ``logger`` (see
+    ``setup_logging``). A single shared instance means it must be detached from
+    both before closing, or a reload would leave a closed handler wired to a
+    live logger.
+    """
+    closed: set[int] = set()
+    for target in (logging.getLogger(), logger):
+        for handler in list(target.handlers):
+            if getattr(handler, _F25_HANDLER_FLAG, False):
+                target.removeHandler(handler)
+                if id(handler) not in closed:
+                    closed.add(id(handler))
+                    handler.close()
+
+
 def setup_logging(
     log_to_file: bool = False, log_file: Optional[str] = None
 ) -> logging.Logger:
@@ -69,12 +88,16 @@ def setup_logging(
     on, a size-rotating file handler is added as well. Idempotent: re-calling
     replaces the handlers this function installed, so a config reload cannot
     stack duplicates.
+
+    The rotating handler is attached to this module's ``logger`` too, not only
+    to the root logger. ``logger`` sets ``propagate = False`` to keep its own
+    console handler from double-printing through the root stream handler; that
+    also means a file handler on the root alone never sees ``log_message``
+    output. Without this second attachment enabling ``log_to_file`` produced an
+    empty file while the channel/console kept working.
     """
     root = logging.getLogger()
-    for handler in list(root.handlers):
-        if getattr(handler, _F25_HANDLER_FLAG, False):
-            root.removeHandler(handler)
-            handler.close()
+    _clear_installed_handlers()
 
     formatter = logging.Formatter(LOG_FORMAT)
 
@@ -93,6 +116,10 @@ def setup_logging(
         rotating.setFormatter(formatter)
         setattr(rotating, _F25_HANDLER_FLAG, True)
         root.addHandler(rotating)
+        # ``logger.propagate`` is False, so records logged through it (every
+        # ``log_message`` line) never reach the root handler above. Attach the
+        # same handler here so the file mirrors the operational log.
+        logger.addHandler(rotating)
 
     # The pre-F25 ``print()`` chronicle was unconditionally visible; keep the
     # startup/balance/feed-mirror lines visible by defaulting the root logger to

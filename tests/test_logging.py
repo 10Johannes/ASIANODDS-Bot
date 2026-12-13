@@ -27,6 +27,25 @@ import telegram_bot.logger as logger_mod
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 _SOURCE_DIR = os.path.join(_PROJECT_ROOT, "telegram_bot")
 
+
+@pytest.fixture(autouse=True)
+def _restore_logging():
+    """Detach ``setup_logging`` handlers from root and the module logger.
+
+    The rotating handler is shared between both, so a test that enables file
+    logging must not leak a closed handler into the next test.
+    """
+    root = logging.getLogger()
+    original_level = root.level
+    yield
+    for target in (root, logger_mod.logger):
+        for handler in list(target.handlers):
+            if getattr(handler, logger_mod._F25_HANDLER_FLAG, False):
+                target.removeHandler(handler)
+                handler.close()
+    root.setLevel(original_level)
+
+
 # F25: the AST scan whitelists exactly these files, each with a justification.
 # A guard that cannot be enabled without being immediately weakened will not be
 # run, so the whitelist is explicit and tiny.
@@ -157,3 +176,24 @@ def test_log_rotation_configured(tmp_path):
                 root.removeHandler(h)
                 h.close()
         root.setLevel(original_level)
+
+
+def test_log_message_reaches_rotating_file(tmp_path):
+    """Enabling log_to_file must capture operational ``log_message`` output.
+
+    Regression: ``telegram_bot.logger.logger`` sets ``propagate = False`` so its
+    own console handler does not double-print through the root stream handler.
+    A rotating file handler attached only to the root therefore never received
+    ``log_message`` lines -- the file was created but stayed empty.
+    """
+    logfile = tmp_path / "bot2bet.log"
+    logger_mod.setup_logging(log_to_file=True, log_file=str(logfile))
+
+    asyncio.run(logger_mod.log_message("file-marker-12345"))
+
+    for target in (logging.getLogger(), logger_mod.logger):
+        for handler in target.handlers:
+            handler.flush()
+
+    assert logfile.exists(), "log_to_file must create the file"
+    assert "file-marker-12345" in logfile.read_text(encoding="utf-8")
