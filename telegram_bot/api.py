@@ -1220,40 +1220,36 @@ class AsianOddsClient:
         # ambiguous transport failure surfaces to the caller, which stops instead
         # of re-sending (see telegram_bot._place_bet_immediately).
         #
-        # A 401/403 is the one safe re-send: the server rejected the request
-        # before processing it, so retrying after a fresh login cannot double-
-        # place. Mirrors get_placement_info's auth retry.
-        auth_retried = False
+        # This includes 401/403: do NOT relogin-and-resend. An auth rejection can
+        # arrive after the book accepted the request (e.g. the session expired
+        # mid-submit), so re-sending the same body created a second ticket under
+        # the same reference (observed live: two Running tickets 31s apart after
+        # a relogin resend). Proactive ensure_authenticated() above handles an
+        # expired session before anything is sent; a 401/403 here fails closed.
         endpoint = endpoint_of(url)
-        while True:
-            started = time.perf_counter()
-            try:
-                resp = self._one_shot_session.post(
-                    url,
-                    json=body,
-                    headers=self._get_headers(),
-                    timeout=(15, 60),
-                )
-            except requests.exceptions.RequestException as exc:
-                record_request(
-                    endpoint,
-                    duration_ms=(time.perf_counter() - started) * 1000.0,
-                    bytes_out=_estimate_body_bytes({"json": body}),
-                    ok=False,
-                )
-                raise _wrap_network_error(exc) from exc
+        started = time.perf_counter()
+        try:
+            resp = self._one_shot_session.post(
+                url,
+                json=body,
+                headers=self._get_headers(),
+                timeout=(15, 60),
+            )
+        except requests.exceptions.RequestException as exc:
             record_request(
                 endpoint,
                 duration_ms=(time.perf_counter() - started) * 1000.0,
-                bytes_in=_response_size(resp),
                 bytes_out=_estimate_body_bytes({"json": body}),
-                ok=resp.status_code < 400,
+                ok=False,
             )
-            if resp.status_code in (401, 403) and not auth_retried:
-                auth_retried = True
-                self.relogin()
-                continue
-            break
+            raise _wrap_network_error(exc) from exc
+        record_request(
+            endpoint,
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            bytes_in=_response_size(resp),
+            bytes_out=_estimate_body_bytes({"json": body}),
+            ok=resp.status_code < 400,
+        )
 
         resp.raise_for_status()
 

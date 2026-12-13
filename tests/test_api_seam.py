@@ -252,6 +252,52 @@ class TestNoNetworkAccess:
         assert primary.calls_to("PlaceBet") == []
         assert len(one_shot.calls_to("PlaceBet")) == 1
 
+    def test_place_bet_401_403_is_never_resent_after_relogin(self) -> None:
+        """A 401/403 after relogin must not re-send PlaceBet.
+
+        Regression (live duplicate): a PlaceBet that got 403 was relogged-in
+        and re-sent, producing two Running tickets under one reference 31s
+        apart. An auth rejection can arrive after the book accepted the
+        request, so the only safe response is to fail closed after one POST.
+        """
+        primary = FakeSession()
+        one_shot = FakeSession().route(
+            "PlaceBet",
+            [
+                FakeResponse({"error": "forbidden"}, status_code=403, text="forbidden"),
+                accepted_bet(),
+            ],
+        )
+        client = AsianOddsClient(
+            username="u",
+            password="p",
+            session=primary,
+            one_shot_session=one_shot,
+        )
+        client._ao_token = "t"
+        client._ao_key = "k"
+        client._service_url = "https://fake.local/api"
+        client._is_registered = True
+        client._last_activity = float("inf")
+        relogins: list[int] = []
+        client.relogin = lambda: relogins.append(1)  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError):
+            client.place_bet(
+                game_id=1,
+                game_type="H",
+                is_full_time=1,
+                market_type_id=0,
+                odds_name="HomeOdds",
+                sports_type=1,
+                bookie_odds="ISN:-0.84",
+                amount=5.0,
+                place_bet_id="attempt-1",
+            )
+
+        assert len(one_shot.calls_to("PlaceBet")) == 1
+        assert relogins == []
+
     def test_shared_session_never_retries_post(self) -> None:
         """A lost PlaceBet response must surface, never be silently re-sent.
 

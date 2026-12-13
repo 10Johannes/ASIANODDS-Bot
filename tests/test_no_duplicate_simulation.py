@@ -57,6 +57,7 @@ LANDED_FAULTS = {
     "timeout_after",
     "http500_after",
     "http429_after",
+    "http403_after",
     "rejected_landed",
 }
 
@@ -68,6 +69,7 @@ ALL_FAULTS = [
     "timeout_before",
     "http500_after",
     "http429_after",
+    "http403_after",
     "duplicate_id",
     "rejected_noref",
     "rejected_landed",
@@ -122,6 +124,10 @@ class BookmakerSession(FakeSession):
                 return FakeResponse({"error": "boom"}, status_code=500, text="boom")
             if fault == "http429_after":
                 return FakeResponse({"error": "rate"}, status_code=429, text="rate")
+            if fault == "http403_after":
+                # Auth rejection AFTER the book recorded the ticket: re-sending
+                # after relogin is exactly how a second ticket was created.
+                return FakeResponse({"error": "forbidden"}, status_code=403, text="forbidden")
             if fault == "pending":
                 return FakeResponse(
                     {
@@ -306,7 +312,7 @@ class TestTransportNeverResendsPlaceBet:
     @pytest.mark.parametrize(
         "fault",
         ["ok", "timeout_before", "timeout_after", "http500_after", "http429_after",
-         "duplicate_id", "rejected_noref", "empty"],
+         "http403_after", "duplicate_id", "rejected_noref", "empty"],
     )
     def test_one_client_call_is_one_post(self, fault):
         book = BookmakerSession([fault])
@@ -392,7 +398,7 @@ class TestChokePointAtMostOneTicket:
         assert len(sim.tip_tickets(1)) == expected
 
     @pytest.mark.parametrize("fault", ["timeout_before", "timeout_after",
-                                       "http500_after", "http429_after",
+                                       "http500_after", "http429_after", "http403_after",
                                        "duplicate_id", "code_negative"])
     def test_ambiguous_faults_are_never_resent(self, monkeypatch, fault):
         # Quick retries are ON: the fix, not the absence of retries, must stop the
